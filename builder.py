@@ -214,25 +214,14 @@ def abs_change(values, lag):
     return round(vals[-1] - vals[-1 - lag], 2)
 
 
-def drop_outliers(pairs, k=6.0):
-    """Retire les points aberrants via médiane ± k*MAD (robuste).
-    Vise les vraies erreurs de flux (Henry Hub à 30 $/MMBtu, prints fantômes),
-    pas les vrais mouvements : k élevé pour ne pas écrêter une crise réelle."""
-    vals = [v for _, v in pairs]
-    if len(vals) < 10:
-        return pairs
-    med = statistics.median(vals)
-    mad = statistics.median([abs(v - med) for v in vals])
-    if mad == 0:
-        return pairs
-    return [(d, v) for d, v in pairs if abs(v - med) <= k * mad]
-
-
 # ---------------------------------------------------------------------------
 # Collecteurs (un par source). Chacun renvoie une liste (date, valeur) ancien->récent
 # ---------------------------------------------------------------------------
 
-EIA_CACHE_SCHEMA = "l0g-energie/eia-cache/v1"
+# Les caches v1 contiennent des observations écrêtées par le filtre statistique.
+# Ils doivent être reconstruits depuis la source, jamais simplement réétiquetés.
+EIA_CACHE_SCHEMA = "l0g-energie/eia-cache/v2"
+EIA_DATA_POLICY = "official-unfiltered-v1"
 
 
 def _eia_cache_path(series_id):
@@ -349,10 +338,10 @@ def _fetch_eia_series_uncached(series_id, length=900):
     for row in rows:
         d = iso_to_date(row.get("period"))
         v = fnum(row.get("value"))
-        if d and v is not None:
+        if d and v is not None and math.isfinite(v):
             out.append((d, v))
     out.sort(key=lambda t: t[0])
-    return drop_outliers(out)
+    return out
 
 
 def fetch_eia_series(series_id, length=900):
@@ -430,7 +419,9 @@ def _fetch_eia_oil_spot_uncached(series, length=900):
     if not out:
         raise RuntimeError("aucun prix spot EIA exploitable pour %s" % series)
     out.sort(key=lambda item: item[0])
-    return drop_outliers(out)
+    # Une valeur extrême publiée par l'EIA reste une observation officielle.
+    # La retirer biaiserait précisément les épisodes de stress recherchés.
+    return out
 
 
 def fetch_eia_oil_spot(series, length=900):
@@ -634,7 +625,19 @@ def derived_spread(a_pairs, b_pairs, unit, label):
     bmap = {d: v for d, v in b_pairs}
     pairs = [(d, v - bmap[d]) for d, v in a_pairs if d in bmap]
     pairs.sort(key=lambda t: t[0])
-    return build_series(pairs, unit, direction=1.0, label=label, change_mode="abs")
+    spread = build_series(pairs, unit, direction=1.0, label=label, change_mode="abs")
+    age = age_days(spread["date"])
+    spread["age_days"] = age
+    spread["stale"] = age is None or age < 0 or age > STALE_MAX_AGE_DAYS
+    spread["quality_status"] = (
+        "stale" if spread["stale"] else
+        "official-delayed" if age > EIA_OIL_DELAY_DAYS else "nominal"
+    )
+    spread["source_warning"] = (
+        "brent_wti_spread: dernière observation commune absente, future ou périmée (%s)"
+        % spread["date"] if spread["stale"] else None
+    )
+    return spread
 
 
 # ---------------------------------------------------------------------------
@@ -725,19 +728,25 @@ def collect():
     series = {}
     notes = []
 
-    def attempt(name, fn, **build_kwargs):
+    def attempt(name, fn, eia_series=None, **build_kwargs):
         """Tente une collecte; sinon qualifie puis réutilise le point précédent."""
         try:
             pairs = fn()
             if not pairs:
                 raise RuntimeError("réponse vide")
             series[name] = build_series(pairs, **build_kwargs)
+            if eia_series:
+                series[name]["source_series"] = eia_series
+                series[name]["source_data_policy"] = EIA_DATA_POLICY
             return pairs
         except Exception as e:  # noqa: BLE001 — on isole chaque source
             msg = "%s indisponible: %s" % (name, _safe_err(e))
-            if name in prev_series:
+            previous = prev_series.get(name)
+            if previous and eia_series and previous.get("source_data_policy") != EIA_DATA_POLICY:
+                msg += "; ancien snapshot EIA filtré non réutilisable, nouvelle collecte requise"
+            elif previous:
                 fallback = cached_fallback(
-                    prev_series[name],
+                    previous,
                     msg,
                     FALLBACK_MAX_AGE_DAYS.get(name),
                 )
@@ -759,10 +768,13 @@ def collect():
 
     # --- Pétrole ---
     brent = attempt("brent", fetch_brent,
+                    eia_series=EIA_OIL_SERIES["brent"],
                     unit="$/bbl", direction=1.0, label="Brent · spot EIA")
     wti = attempt("wti", fetch_wti,
+                  eia_series=EIA_OIL_SERIES["wti"],
                   unit="$/bbl", direction=1.0, label="WTI · spot EIA")
     attempt("crude_stocks_us", lambda: fetch_eia_series("PET.WCESTUS1.W"),
+            eia_series="PET.WCESTUS1.W",
             unit="kb", direction=-1.0, label="Stocks brut US (hors SPR)")
     # Transparence + fraîcheur des cartes pétrole. La source EIA, la série, le
     # dernier contrôle réseau/cache et l'ancienneté du point sont publiés. Le
@@ -772,9 +784,12 @@ def collect():
     if brent and wti:
         series["brent_wti_spread"] = derived_spread(
             brent, wti, unit="$/bbl", label="Spread Brent-WTI")
+        if series["brent_wti_spread"]["source_warning"]:
+            notes.append(series["brent_wti_spread"]["source_warning"])
 
     # --- Gaz ---
     attempt("henry_hub", lambda: fetch_eia_series("NG.RNGWHHD.D"),
+            eia_series="NG.RNGWHHD.D",
             unit="$/MMBtu", direction=1.0, label="Henry Hub · spot EIA")
     attempt("gas_storage_eu", fetch_gie_eu_storage,
             unit="% plein", direction=-1.0, label="Stockage gaz Europe")

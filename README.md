@@ -109,10 +109,14 @@ Toutes primaires, toutes gratuites.
   pétrole 30 %, gaz 25 %, électricité 20 %, positionnement 15 %, contexte 10 %.
 - **Régimes** : détendu < 30, normal 30-55, tendu 55-75, crise > 75.
 
-Robustesse statistique : un **filtre d'outliers** (médiane ± k·MAD, k = 6) retire les prints
-de données aberrants (ex. un Henry Hub fantôme à 30 $/MMBtu) sans écrêter les vrais
-mouvements de marché. La part fossile France utilise une **baseline de ~5 jours** (pagination
-ODRE) pour capter le cycle jour/nuit au lieu de subir le bruit intraday.
+Les observations EIA valides sont conservées, même lorsqu'elles sont extrêmes :
+un seuil statistique ne prouve pas une erreur de source et supprimerait les épisodes
+de stress que l'indice doit mesurer. Les valeurs manquantes ou non finies restent
+exclues ; le pétrole conserve ses contrôles de série, de fréquence et d'unité.
+Le spread Brent-WTI utilise uniquement les dates communes et sort du score si sa
+dernière observation commune dépasse le seuil de fraîcheur du pétrole.
+La part fossile France utilise une **baseline de ~5 jours** (pagination ODRE) pour
+capter le cycle jour/nuit au lieu de subir le bruit intraday.
 
 ---
 
@@ -258,6 +262,13 @@ unités systemd. Il sauvegarde ensuite le builder et les unités actifs dans
 `/var/backups/energie-*`, sans modifier `/etc/energie/env`. Un échec après activation
 restaure automatiquement la version précédente. La réussite exige enfin un service sans
 erreur, un timer actif et un snapshot contenant les contrats EIA Brent/WTI attendus.
+
+La correction du filtre EIA impose le cache `l0g-energie/eia-cache/v2` : les caches
+v1 sont ignorés et renouvelés depuis l'EIA au prochain calcul. Chaque série EIA
+recalculée porte `source_data_policy=official-unfiltered-v1`. Si cette collecte
+échoue, un ancien snapshot sans cette preuve ne peut pas alimenter le nouveau
+score ; la série reste indisponible avec une explication dans `notes`. Les archives
+historiques ne sont pas réécrites comme si ce recalcul avait été connu à leur date.
 
 ### 6. Vérification finale
 

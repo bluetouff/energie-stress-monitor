@@ -150,6 +150,13 @@ for name, expected in (("brent", "RBRTE"), ("wti", "RWTC")):
         raise SystemExit("série EIA inattendue pour " + name)
     if item.get("source_refresh_mode") not in ("network", "cache"):
         raise SystemExit("preuve de rafraîchissement absente pour " + name)
+    if item.get("source_data_policy") != "official-unfiltered-v1":
+        raise SystemExit("collecte EIA non filtrée non vérifiée pour " + name)
+    if item.get("stale") is not False:
+        raise SystemExit("observation pétrole périmée pour " + name)
+spread = snapshot.get("series", {}).get("brent_wti_spread") or {}
+if not spread.get("date") or spread.get("stale") is not False:
+    raise SystemExit("spread Brent-WTI absent ou périmé")
 print(json.dumps({
     "generated": snapshot.get("generated"),
     "composite": snapshot.get("composite"),

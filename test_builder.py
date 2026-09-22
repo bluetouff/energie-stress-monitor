@@ -1,4 +1,6 @@
 import datetime
+import contextlib
+import io
 import json
 import os
 import tempfile
@@ -112,6 +114,80 @@ class EiaOilFetchTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "fréquence"):
                 builder.fetch_eia_oil_spot("RBRTE")
 
+    def test_official_extremes_survive_collection_cache_and_scoring(self):
+        # Historique synthétique de test + points EIA de septembre 2026 ayant
+        # déclenché l'incident : le filtre MAD supprimait les derniers points.
+        start = datetime.date(2026, 7, 1)
+        pairs = [(start + datetime.timedelta(days=i), 75.0 + i % 5) for i in range(40)]
+        pairs += [(datetime.date(2026, 9, day), value) for day, value in (
+            (9, 109.51), (10, 120.98), (11, 118.06), (14, 121.25), (15, 130.80),
+        )]
+        payload = self.payload()
+        payload["response"]["data"] = [
+            {"period": day.isoformat(), "series": "RBRTE", "units": "$/BBL", "value": str(value)}
+            for day, value in reversed(pairs)
+        ]
+        with mock.patch.object(builder, "http_json", return_value=payload) as get:
+            fetched = builder.fetch_eia_oil_spot("RBRTE")
+            cached = builder.fetch_eia_oil_spot("RBRTE")
+        self.assertEqual(get.call_count, 1)
+        self.assertEqual(fetched, pairs)
+        self.assertEqual(cached, pairs)
+        row = builder.build_series(cached, "$/bbl", 1.0, "Brent")
+        self.assertEqual(row["date"], "2026-09-15")
+        self.assertEqual(row["value"], 130.80)
+        self.assertEqual(row["spark"][-2:], [121.25, 130.80])
+        self.assertIsNotNone(row["score"])
+
+    def test_valid_negative_prices_are_kept_but_nonfinite_values_are_not(self):
+        payload = self.payload(series="RWTC")
+        for i, value in enumerate(("-37.63", "NaN", "Infinity", "-Infinity", None)):
+            payload["response"]["data"].append({
+                "period": f"2026-07-{28 + i:02d}", "series": "RWTC",
+                "units": "$/BBL", "value": value,
+            })
+        with mock.patch.object(builder, "http_json", return_value=payload):
+            pairs = builder.fetch_eia_oil_spot("RWTC")
+        self.assertEqual(pairs[-1], (datetime.date(2026, 7, 28), -37.63))
+        self.assertEqual(len(pairs), 3)
+
+    def test_other_eia_series_keep_extremes_and_reject_nonfinite_values(self):
+        rows = [{"period": f"2026-07-{i + 1:02d}", "value": 2.0 + i % 3} for i in range(20)]
+        rows += [
+            {"period": "2026-07-21", "value": 30.0},
+            {"period": "2026-07-22", "value": "NaN"},
+            {"period": "2026-07-23", "value": "Infinity"},
+        ]
+        with mock.patch.object(builder, "http_json", return_value={"response": {"data": rows}}):
+            pairs = builder.fetch_eia_series("NG.RNGWHHD.D")
+        self.assertEqual(len(pairs), 21)
+        self.assertEqual(pairs[-1], (datetime.date(2026, 7, 21), 30.0))
+
+    def write_legacy_cache(self):
+        path = builder._eia_cache_path("RBRTE")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump({
+                "schema": "l0g-energie/eia-cache/v1", "series": "RBRTE",
+                "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "pairs": [["2026-07-24", 100.31]],
+            }, handle)
+        return path
+
+    def test_recent_legacy_cache_is_refetched_instead_of_relabelled(self):
+        path = self.write_legacy_cache()
+        with mock.patch.object(builder, "http_json", return_value=self.payload()) as get:
+            pairs = builder.fetch_eia_oil_spot("RBRTE")
+        self.assertEqual(get.call_count, 1)
+        self.assertEqual(pairs[-1][0], datetime.date(2026, 7, 27))
+        with open(path, encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle)["schema"], builder.EIA_CACHE_SCHEMA)
+
+    def test_failed_migration_never_returns_the_legacy_cache(self):
+        self.write_legacy_cache()
+        with mock.patch.object(builder, "http_json", side_effect=RuntimeError("EIA unavailable")):
+            with self.assertRaisesRegex(RuntimeError, "EIA unavailable"):
+                builder.fetch_eia_oil_spot("RBRTE")
+
 
 class OilProvenanceTest(unittest.TestCase):
     def setUp(self):
@@ -209,6 +285,86 @@ class CachedFallbackTest(unittest.TestCase):
         })
         self.assertEqual(subindices["electricite"]["score"], 80.0)
         self.assertEqual(composite["score"], 80.0)
+
+
+class OilSpreadTest(unittest.TestCase):
+    def pairs(self, age, value=80.0):
+        latest = datetime.datetime.now(datetime.timezone.utc).date() - datetime.timedelta(days=age)
+        return [(latest - datetime.timedelta(days=39-i), value + i % 5) for i in range(40)]
+
+    def test_stale_common_date_is_excluded_from_composite(self):
+        spread = builder.derived_spread(self.pairs(11, 100), self.pairs(2), "$/bbl", "Spread")
+        self.assertTrue(spread["stale"])
+        self.assertEqual(spread["quality_status"], "stale")
+        self.assertIsNotNone(spread["source_warning"])
+        comp, sub = builder.composite({"brent_wti_spread": spread, "wti": {"score": 40.0}})
+        self.assertEqual(sub["petrole"]["score"], 40.0)
+        self.assertEqual(comp["score"], 40.0)
+
+    def test_fresh_tips_do_not_hide_an_old_common_date(self):
+        old = self.pairs(11)
+        today = datetime.datetime.now(datetime.timezone.utc).date()
+        a = old + [(today - datetime.timedelta(days=1), 90.0)]
+        b = old + [(today, 80.0)]
+        spread = builder.derived_spread(a, b, "$/bbl", "Spread")
+        self.assertTrue(spread["stale"])
+        self.assertEqual(spread["age_days"], 11)
+
+    def test_ten_day_boundary_and_empty_intersection(self):
+        spread = builder.derived_spread(self.pairs(10), self.pairs(10), "$/bbl", "Spread")
+        self.assertFalse(spread["stale"])
+        self.assertEqual(spread["quality_status"], "official-delayed")
+        empty = builder.derived_spread([], self.pairs(2), "$/bbl", "Spread")
+        self.assertTrue(empty["stale"])
+        self.assertIsNone(empty["score"])
+
+
+class EiaSnapshotMigrationTest(unittest.TestCase):
+    def collect_with_failure(self, previous, oil_pairs=None):
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(builder, "load_previous", return_value={"series": previous}))
+            for name in ("fetch_brent", "fetch_wti", "fetch_eia_series", "fetch_gie_eu_storage",
+                         "fetch_entsoe_dayahead", "fetch_cftc_net", "fetch_odre_france"):
+                stack.enter_context(mock.patch.object(builder, name, side_effect=RuntimeError("offline")))
+            if oil_pairs is not None:
+                stack.enter_context(mock.patch.object(builder, "fetch_brent", return_value=oil_pairs))
+                stack.enter_context(mock.patch.object(builder, "fetch_wti", return_value=oil_pairs))
+            stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            return builder.collect()
+
+    def test_successful_collection_exports_policy_and_common_date(self):
+        latest = datetime.datetime.now(datetime.timezone.utc).date() - datetime.timedelta(days=2)
+        pairs = [(latest - datetime.timedelta(days=39-i), 80.0 + i % 5) for i in range(40)]
+        series, _ = self.collect_with_failure({}, pairs)
+        for name in ("brent", "wti"):
+            self.assertEqual(series[name]["source_data_policy"], builder.EIA_DATA_POLICY)
+            self.assertEqual(series[name]["date"], latest.isoformat())
+        self.assertEqual(series["brent_wti_spread"]["date"], latest.isoformat())
+        self.assertFalse(series["brent_wti_spread"]["stale"])
+
+    def test_old_filtered_snapshot_cannot_reenter_scoring_on_failure(self):
+        today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+        previous = {name: {"date": today, "score": 80, "stale": False}
+                    for name in ("brent", "wti", "henry_hub", "crude_stocks_us", "brent_wti_spread")}
+        series, notes = self.collect_with_failure(previous)
+        for name in previous:
+            self.assertNotIn(name, series)
+        self.assertTrue(any("ancien snapshot EIA filtré non réutilisable" in note for note in notes))
+        self.assertIsNone(builder.composite(series)[0]["score"])
+
+    def test_corrected_snapshot_still_has_a_bounded_fallback(self):
+        today = datetime.datetime.now(datetime.timezone.utc).date()
+        previous = {"brent": {
+            "date": today.isoformat(), "score": 80, "stale": False,
+            "source_data_policy": builder.EIA_DATA_POLICY,
+        }}
+        series, _ = self.collect_with_failure(previous)
+        self.assertEqual(series["brent"]["quality_status"], "cached-current")
+        self.assertEqual(builder.composite(series)[0]["score"], 80)
+        previous["brent"]["date"] = (today - datetime.timedelta(days=11)).isoformat()
+        series, _ = self.collect_with_failure(previous)
+        self.assertTrue(series["brent"]["stale"])
+        self.assertIsNone(builder.composite(series)[0]["score"])
 
 
 class SourcePolicyTest(unittest.TestCase):
