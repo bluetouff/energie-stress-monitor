@@ -107,8 +107,9 @@
     return node;
   }
 
-  function section(title, ids, snap, opts) {
+  function section(title, ids, snap, anchor) {
     var frag = el("section", "series-section");
+    if (anchor) frag.id = anchor;
     var h = el("div", "section-h");
     h.appendChild(el("h2", null, title));
     h.appendChild(el("div", "hr"));
@@ -116,7 +117,7 @@
     var grid = el("div", "grid");
     ids.forEach(function (id) {
       var s = snap.series[id];
-      if (s) grid.appendChild(renderCard(s, opts));
+      if (s) grid.appendChild(renderCard(s));
     });
     frag.appendChild(grid);
     return frag;
@@ -238,9 +239,9 @@
     root.innerHTML = "";
     root.appendChild(renderHero(snap));
 
-    root.appendChild(section("Pétrole", ["brent", "wti", "brent_wti_spread", "crude_stocks_us"], snap));
-    root.appendChild(section("Gaz", ["henry_hub", "gas_storage_eu"], snap));
-    root.appendChild(section("Électricité", ["elec_fr", "elec_de", "fossil_share_fr", "co2_fr"], snap));
+    root.appendChild(section("Pétrole", ["brent", "wti", "brent_wti_spread", "crude_stocks_us"], snap, "petrole"));
+    root.appendChild(section("Gaz", ["henry_hub", "gas_storage_eu"], snap, "gaz"));
+    root.appendChild(section("Électricité", ["elec_fr", "elec_de", "fossil_share_fr", "co2_fr"], snap, "electricite"));
     root.appendChild(section("Positionnement (CFTC)", ["cftc_wti_net", "cftc_natgas_net"], snap));
 
     // section live

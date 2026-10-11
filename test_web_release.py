@@ -46,6 +46,22 @@ class WebReleaseTest(unittest.TestCase):
         self.assertIn(('href="app.' + REVISION + '.css"').encode(), assets["index.html"])
         self.assertIn(('src="app.' + REVISION + '.js"').encode(), assets["index.html"])
         self.assertEqual(manifest["revision"], REVISION)
+        for name in release.WEB_ASSETS:
+            stem, extension = name.rsplit(".", 1)
+            versioned = stem + "." + REVISION + "." + extension
+            self.assertIn(('"' + versioned + '"').encode(), assets["index.html"])
+            self.assertEqual(assets[versioned], self.files["web/" + name])
+            self.assertEqual(manifest["files"][versioned], hashlib.sha256(assets[versioned]).hexdigest())
+
+    def test_favicons_are_identical_to_verified_l0g_public_assets(self):
+        expected = {
+            "favicon.svg": "73ff2df7e3dcc29516c8fc89cfe50c54bfaa95861930027b862d742740a32fb5",
+            "favicon.ico": "378ebed8b57179e19aea1d4747fc0410f705e5fc83a8725c7152d1206daaa779",
+            "favicon-32x32.png": "01e349f470d82a7d3890097f91541897951968f6a8f8e4336174b017d9c817bc",
+            "apple-touch-icon.png": "65470a4b86514f70b3cb88680830265b43f796e8e6985c92257b3216e4ab2fc6",
+        }
+        for name, digest in expected.items():
+            self.assertEqual(hashlib.sha256(self.files["web/" + name]).hexdigest(), digest, name)
 
     def test_wrong_hash_revision_and_missing_files_fail_closed(self):
         path, digest = self.archive()

@@ -6,7 +6,9 @@ officielles. En ligne : [energie.l0g.fr](https://energie.l0g.fr).
 
 L'interface reprend la palette sombre de [l0g.fr](https://l0g.fr), sa marque et sa
 hiérarchie éditoriale. Le logo et les liens de l'en-tête et du pied de page ramènent
-vers l0g. Les polices restent locales au système, sans téléchargement externe.
+vers l0g. L'en-tête, sa navigation et le liseré dégradé suivent YCT ; les favicons
+SVG, ICO, PNG et Apple reprennent les fichiers servis par l0g.fr. Les polices restent
+locales au système, sans téléchargement externe.
 
 ---
 
@@ -160,10 +162,10 @@ stocke ni URL ni clé. Les messages d'erreur masquent les clés (`_safe_err`).
 
 ### Mise à jour de l'interface seule
 
-`deploy/activate-web-release.py` publie uniquement HTML, CSS et JavaScript. Il ne
+`deploy/activate-web-release.py` publie uniquement HTML, CSS, JavaScript et icônes. Il ne
 modifie ni `snapshot.json`, ni le builder, ni les secrets, ni Apache ou systemd.
 Créer une archive du commit validé avec un préfixe `energie-web-REVISION/`, contenant
-seulement `web/index.html`, `web/app.css`, `web/app.js` et cet activateur. `REVISION`
+seulement `web/index.html`, les assets de `WEB_ASSETS` dans `web/` et cet activateur. `REVISION`
 désigne le SHA Git complet de 40 caractères, `SHA256` l'empreinte de cette archive.
 
 Après transfert par la voie autorisée, vérifier SHA256 avant d'extraire l'activateur,

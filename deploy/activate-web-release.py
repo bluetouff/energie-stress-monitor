@@ -13,7 +13,8 @@ import tarfile
 import tempfile
 
 
-WEB_FILES = ("web/index.html", "web/app.css", "web/app.js")
+WEB_ASSETS = ("app.css", "app.js", "favicon.svg", "favicon.ico", "favicon-32x32.png", "apple-touch-icon.png")
+WEB_FILES = ("web/index.html", *("web/" + name for name in WEB_ASSETS))
 ENTRYPOINT = "deploy/activate-web-release.py"
 
 
@@ -57,9 +58,10 @@ def read_release(archive, expected_hash, revision):
 def prepare_files(files, revision):
     html = files["web/index.html"].decode("utf-8")
     assets = {}
-    for name in ("app.css", "app.js"):
-        reference = ('href="' if name.endswith("css") else 'src="') + name + '"'
-        versioned = "app." + revision + "." + name.rsplit(".", 1)[1]
+    for name in WEB_ASSETS:
+        reference = ('src="' if name == "app.js" else 'href="') + name + '"'
+        stem, extension = name.rsplit(".", 1)
+        versioned = stem + "." + revision + "." + extension
         if html.count(reference) != 1:
             raise ValueError("Unexpected HTML asset reference: " + name)
         html = html.replace(reference, reference.replace(name, versioned))
