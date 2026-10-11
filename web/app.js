@@ -101,14 +101,14 @@
     }
 
     if (s.stale) {
-      var tag = el("span", "stale-tag", "stale");
+      var tag = el("span", "stale-tag", "Donnée périmée · hors du score");
       node.appendChild(tag);
     }
     return node;
   }
 
   function section(title, ids, snap, opts) {
-    var frag = document.createDocumentFragment();
+    var frag = el("section", "series-section");
     var h = el("div", "section-h");
     h.appendChild(el("h2", null, title));
     h.appendChild(el("div", "hr"));
@@ -132,12 +132,14 @@
 
     // carte jauge
     var g = el("div", "gaugecard");
-    g.appendChild(el("div", "eyebrow", "Indice composite de stress"));
+    g.appendChild(el("h2", "eyebrow", "Indice composite de stress"));
     var num = el("div", "composite-num");
     var sc = el("span", "score", score == null ? "—" : score);
     var rg = el("span", "regime", (comp.regime || "n/d"));
     rg.style.color = regimeColor(comp.regime);
-    num.appendChild(sc); num.appendChild(rg);
+    num.appendChild(sc);
+    num.appendChild(el("span", "score-unit", "/ 100"));
+    num.appendChild(rg);
     g.appendChild(num);
 
     g.appendChild(el("div", "driver", buildDriver(sub)));
@@ -157,7 +159,7 @@
 
     // carte rails
     var d = el("div", "drivers");
-    d.appendChild(el("h3", null, "Sous-indices"));
+    d.appendChild(el("h2", null, "Sous-indices"));
     var order = ["petrole", "gaz", "electricite", "positionnement", "contexte"];
     var names = { petrole: "Pétrole", gaz: "Gaz", electricite: "Électricité", positionnement: "Positionnement", contexte: "Contexte FX" };
     order.forEach(function (k) {
@@ -242,12 +244,14 @@
     root.appendChild(section("Positionnement (CFTC)", ["cftc_wti_net", "cftc_natgas_net"], snap));
 
     // section live
+    var live = el("section", "series-section");
     var h = el("div", "section-h");
     h.appendChild(el("h2", null, "Live · sans clé"));
     h.appendChild(el("div", "hr"));
-    root.appendChild(h);
+    live.appendChild(h);
     var lg = el("div", "grid"); lg.id = "livegrid";
-    root.appendChild(lg);
+    live.appendChild(lg);
+    root.appendChild(live);
 
     root.appendChild(renderFooter(snap));
 
@@ -262,9 +266,10 @@
   }
 
   function renderFooter(snap) {
-    var f = el("div", "foot");
+    var f = el("section", "foot");
+    f.id = "methodologie";
     var left = el("div");
-    left.appendChild(el("h4", null, "Méthodologie"));
+    left.appendChild(el("h2", null, "Méthodologie"));
     var m = snap.methodology || {};
     var p1 = el("p");
     p1.textContent = "Chaque série est normalisée en z-score sur une fenêtre glissante d'environ "
@@ -291,7 +296,7 @@
     f.appendChild(left);
 
     var right = el("div");
-    right.appendChild(el("h4", null, "Sources primaires"));
+    right.appendChild(el("h2", null, "Sources primaires"));
     var ul = el("ul");
     (snap.sources || []).forEach(function (s) {
       var li = el("li");

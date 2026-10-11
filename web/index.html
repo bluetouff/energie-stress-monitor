@@ -4,22 +4,46 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<title>Stress énergétique — moniteur multi-actifs</title>
+<meta name="theme-color" content="#0c0d10">
+<title>Stress énergétique | l0g</title>
 <meta name="description" content="Indice de stress des marchés de l'énergie : pétrole, gaz, électricité, positionnement. Sources primaires (EIA, ENTSO-E, GIE, CFTC, ODRE).">
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
+<a class="skip-link" href="#root">Aller aux indicateurs</a>
 <div class="wrap">
 
-  <header class="tape">
-    <div class="brand"><span class="sq" aria-hidden="true"></span>STRESS&nbsp;ÉNERGÉTIQUE<span class="v">v1</span></div>
-    <div class="tag">pétrole · gaz · électricité · positionnement</div>
-    <div class="pill"><span class="dot live" id="livedot" aria-hidden="true"></span><span id="snaptime">chargement…</span></div>
+  <header class="site-header">
+    <a class="brand" href="https://l0g.fr/" aria-label="l0g, accueil">
+      <span class="brand-mark">l<span class="brand-zero">0</span>g<span class="brand-cursor" aria-hidden="true">_</span></span>
+      <span class="brand-tag">Lire les mécanismes<br>avant qu’ils deviennent l’événement</span>
+    </a>
+    <a class="home-link" href="https://l0g.fr/">Explorer l0g.fr <span aria-hidden="true">↗</span></a>
   </header>
 
-  <div id="root">
-    <p class="tag" style="margin-top:30px">Lecture du snapshot…</p>
+  <div class="page-intro">
+    <p class="eyebrow"><span aria-hidden="true">//</span> l0g · observatoire de l’énergie</p>
+    <h1>Stress énergétique<span class="title-dot">.</span></h1>
+    <p class="intro-text">Pétrole, gaz, électricité et positionnement : une lecture des tensions de marché, à partir de sources primaires.</p>
+    <div class="intro-meta">
+      <div class="pill" role="status"><span class="dot live" id="livedot" aria-hidden="true"></span><span id="snaptime">Lecture du snapshot…</span></div>
+      <a href="#methodologie">Méthode &amp; sources <span aria-hidden="true">↓</span></a>
+    </div>
   </div>
+
+  <main id="root" tabindex="-1" aria-label="Indicateurs de stress énergétique">
+    <p class="loading">Lecture du snapshot…</p>
+  </main>
+  <noscript><p class="note">JavaScript est nécessaire pour afficher les indicateurs. Les <a href="snapshot.json">données du snapshot</a> restent consultables.</p></noscript>
+
+  <footer class="site-footer">
+    <div>
+      <a class="brand-mark footer-brand" href="https://l0g.fr/" aria-label="l0g, accueil">l<span class="brand-zero">0</span>g<span class="brand-cursor" aria-hidden="true">_</span></a>
+      <p>Sources primaires, méthodes publiques, limites visibles.</p>
+    </div>
+    <a class="home-link" href="https://l0g.fr/">Retrouver les analyses sur l0g.fr <span aria-hidden="true">↗</span></a>
+    <p class="disclaimer">Un outil de surveillance, pas un conseil en investissement.</p>
+  </footer>
 
 </div>
 

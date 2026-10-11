@@ -4,6 +4,10 @@ Un tableau de bord qui mesure, en un seul chiffre de 0 à 100, le niveau de tens
 des marchés de l'énergie (pétrole, gaz, électricité), à partir de sources de données
 officielles. En ligne : [energie.l0g.fr](https://energie.l0g.fr).
 
+L'interface reprend la palette sombre de [l0g.fr](https://l0g.fr), sa marque et sa
+hiérarchie éditoriale. Le logo et les liens de l'en-tête et du pied de page ramènent
+vers l0g. Les polices restent locales au système, sans téléchargement externe.
+
 ---
 
 ## C'est quoi, en clair ?
@@ -153,6 +157,30 @@ stocke ni URL ni clé. Les messages d'erreur masquent les clés (`_safe_err`).
 ---
 
 ## Déploiement pas à pas (Debian + Apache)
+
+### Mise à jour de l'interface seule
+
+`deploy/activate-web-release.py` publie uniquement HTML, CSS et JavaScript. Il ne
+modifie ni `snapshot.json`, ni le builder, ni les secrets, ni Apache ou systemd.
+Créer une archive du commit validé avec un préfixe `energie-web-REVISION/`, contenant
+seulement `web/index.html`, `web/app.css`, `web/app.js` et cet activateur. `REVISION`
+désigne le SHA Git complet de 40 caractères, `SHA256` l'empreinte de cette archive.
+
+Après transfert par la voie autorisée, vérifier SHA256 avant d'extraire l'activateur,
+puis contrôler sans privilège :
+
+```bash
+python3 deploy/activate-web-release.py ARCHIVE SHA256 REVISION --verify-only
+```
+
+L'administrateur active avec la même commande sans `--verify-only`, via `sudo`.
+L'activateur vérifie les chemins, types de fichiers, empreintes et son propre contenu.
+Il sauvegarde l'index et le manifeste sous `/var/backups/energie-web-*`, publie des
+assets nommés par révision pour éviter le cache précédent, puis remplace atomiquement
+l'index. Il restaure l'index et le manifeste en cas d'échec. Les anciens assets restent
+disponibles pour les pages déjà ouvertes. `web-release.json` permet de contrôler la
+révision et les empreintes réellement servies en HTTPS. Pour un retour manuel,
+restaurer l'index sauvegardé et le manifeste s'il existait ; ne pas toucher au snapshot.
 
 ### 0. Clés d'API
 
