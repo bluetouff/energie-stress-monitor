@@ -108,6 +108,21 @@ class EiaOilFetchTest(unittest.TestCase):
                 builder.fetch_eia_oil_spot("RWTC")
         self.assertEqual(get.call_count, 1)
 
+    def test_eia_timeout_retries_once_and_caches_the_official_response(self):
+        timeout = builder.urllib.error.URLError(TimeoutError("timed out"))
+        with mock.patch.object(builder, "http_json", side_effect=[timeout, self.payload()]) as get:
+            points = builder.fetch_eia_oil_spot("RBRTE")
+            self.assertEqual(points, builder.fetch_eia_oil_spot("RBRTE"))
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual(get.call_args.kwargs, {"timeout": min(5, builder.HTTP_TIMEOUT)})
+
+    def test_persistent_eia_timeout_does_not_create_a_cache(self):
+        with mock.patch.object(builder, "http_json", side_effect=TimeoutError("timed out")) as get:
+            with self.assertRaises(TimeoutError):
+                builder.fetch_eia_oil_spot("RWTC")
+        self.assertEqual(get.call_count, 2)
+        self.assertIsNone(builder._read_eia_cache("RWTC"))
+
     def test_rejects_non_daily_payload(self):
         with mock.patch.object(
                 builder, "http_json", return_value=self.payload(frequency="weekly")):

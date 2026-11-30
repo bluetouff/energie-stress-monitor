@@ -51,8 +51,8 @@ GIE_KEY = os.environ.get("GIE_KEY", "").strip()
 ENTSOE_TOKEN = os.environ.get("ENTSOE_TOKEN", "").strip()
 
 # Le timer général reste à 30 min pour les sources intrajournalières, mais
-# l'EIA n'est jamais interrogée plus souvent que cette fenêtre. Les réponses
-# publiques validées sont mises en cache côté serveur, sans aucune clé.
+# L'EIA est reconsultée quand le cache a expiré, avec une relance courte
+# uniquement en cas de timeout. Les réponses validées sont mises en cache.
 EIA_MIN_REFRESH_SECONDS = int(os.environ.get("ENERGIE_EIA_MIN_REFRESH_SECONDS", "14400"))
 EIA_CACHE_DIR = os.environ.get(
     "ENERGIE_EIA_CACHE_DIR", os.path.join(HERE, ".cache", "eia"))
@@ -119,8 +119,19 @@ def http_get(url, headers=None, timeout=HTTP_TIMEOUT):
         return data
 
 
-def http_json(url, headers=None):
-    return json.loads(http_get(url, headers=headers).decode("utf-8"))
+def http_json(url, headers=None, timeout=HTTP_TIMEOUT):
+    return json.loads(http_get(url, headers=headers, timeout=timeout).decode("utf-8"))
+
+
+def _eia_json(url):
+    try:
+        return http_json(url)
+    except urllib.error.URLError as error:
+        if not isinstance(error.reason, TimeoutError):
+            raise
+    except TimeoutError:
+        pass
+    return http_json(url, timeout=min(5, HTTP_TIMEOUT))
 
 
 def fnum(x):
@@ -332,7 +343,7 @@ def _fetch_eia_series_uncached(series_id, length=900):
         "sort[0][direction]": "desc",
     })
     url = "https://api.eia.gov/v2/seriesid/%s?%s" % (urllib.parse.quote(series_id), qs)
-    data = http_json(url)
+    data = _eia_json(url)
     rows = data.get("response", {}).get("data", [])
     out = []
     for row in rows:
@@ -404,7 +415,7 @@ def _fetch_eia_oil_spot_uncached(series, length=900):
         ("sort[0][direction]", "desc"),
         ("length", str(length)),
     ])
-    data = http_json("https://api.eia.gov/v2/petroleum/pri/spt/data/?" + qs)
+    data = _eia_json("https://api.eia.gov/v2/petroleum/pri/spt/data/?" + qs)
     response = data.get("response") or {}
     if response.get("frequency") != "daily":
         raise RuntimeError("fréquence EIA pétrole inattendue")

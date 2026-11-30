@@ -241,10 +241,10 @@ momentanément indisponibles. Un point déjà publié reste `cached-current` dan
 normale de fraîcheur, puis passe automatiquement `stale` ; `elec_fr`/`elec_de` sans token
 ENTSO-E sont donc absents au premier build, ce qui est normal.
 
-Le timer continue de calculer toutes les 30 minutes, mais chaque série EIA n'effectue au
-maximum qu'un contrôle réseau toutes les quatre heures. Les exécutions intermédiaires
-lisent un petit cache JSON local. Il n'y a ni boucle de retry, ni appel direct depuis les
-visiteurs, ni clé dans le cache.
+Le timer continue de calculer toutes les 30 minutes. Une série EIA contrôlée avec succès
+est lue depuis le cache JSON local pendant quatre heures par défaut. Lors d'un contrôle
+réseau, un dépassement de délai déclenche une seule relance avec un délai de cinq secondes
+au plus. Si elle échoue, le repli garde la date d'origine et le statut dégradé.
 
 ### 4. systemd
 
