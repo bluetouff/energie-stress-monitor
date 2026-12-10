@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Publish only the web interface, preserving the independently produced snapshot."""
 import argparse
+import fcntl
 import hashlib
 import io
 import json
@@ -9,6 +10,8 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import subprocess
+import sys
 import tarfile
 import tempfile
 
@@ -125,6 +128,32 @@ def activate(files, revision, target, backup_parent):
     return {**manifest, "backup": str(backup)}
 
 
+def retain_verified_web(result, args):
+    helper = '/usr/local/sbin/zen-retain-verified-package'
+    if not os.access(helper, os.X_OK):
+        print('Énergie active. Lanceur de rétention absent.', file=sys.stderr)
+        return
+    command = ['/usr/bin/curl', '--disable', '--proto', '=https', '--fail', '--silent',
+               '--show-error', '--max-time', '10', '--max-filesize', str(1024 * 1024)]
+    base = 'https://energie.l0g.fr/'
+    manifest = {'revision': result['revision'], 'files': result['files']}
+    latest = json.loads(subprocess.check_output([*command, base + 'web-release.json'], timeout=12))
+    if latest != manifest:
+        raise ValueError('Manifeste HTTPS différent du déploiement')
+    for name, digest in manifest['files'].items():
+        body = subprocess.check_output([*command, base + name], timeout=12)
+        if sha256(body) != digest:
+            raise ValueError('Ressource HTTPS différente du déploiement')
+    old_manifest = Path(result['backup']) / 'web-release.json'
+    previous = '-'
+    if old_manifest.is_file():
+        value = json.loads(old_manifest.read_bytes()).get('revision')
+        if isinstance(value, str) and re.fullmatch(r'[0-9a-f]{40}', value):
+            previous = value
+    subprocess.run([helper, 'energie-web', args.revision, previous,
+                    str(Path(args.archive).absolute()), args.sha256], check=True, timeout=90)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive")
@@ -140,7 +169,19 @@ def main():
     else:
         if os.geteuid() != 0:
             raise PermissionError("Run activation with sudo")
-        result = activate(files, args.revision, "/var/www/html/energie", "/var/backups")
+        lock_path = '/run/energie-web-deploy.lock'
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(lock_path, flags, 0o600), 'r+b') as lock:
+            info = os.fstat(lock.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                    or stat.S_IMODE(info.st_mode) != 0o600):
+                raise ValueError('Verrou de déploiement inattendu')
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = activate(files, args.revision, "/var/www/html/energie", "/var/backups")
+            try:
+                retain_verified_web(result, args)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                print(f'Énergie active. Rétention reportée : {error}', file=sys.stderr)
     print(json.dumps(result, sort_keys=True))
 
 
