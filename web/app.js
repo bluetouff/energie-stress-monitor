@@ -7,6 +7,94 @@
 (function () {
   "use strict";
 
+  const english = new URLSearchParams(location.search).get("lang") === "en";
+  const labels = {
+    "Aller aux indicateurs": "Skip to indicators",
+    "l0g, accueil": "l0g home",
+    "Lire les mécanismes": "Understand the forces",
+    "avant qu’ils deviennent l’événement": "behind the headlines",
+    "Retour à l0g.fr": "Back to l0g.fr",
+    "Sections du moniteur": "Monitor sections",
+    "Stress énergétique": "Energy stress",
+    "Pétrole": "Oil",
+    "Gaz": "Gas",
+    "Électricité": "Electricity",
+    "l0g · observatoire de l’énergie": "l0g · energy monitor",
+    "Pétrole, gaz, électricité et positionnement : une lecture des tensions de marché, à partir de sources primaires.": "Track pressure on oil, gas and electricity markets and see how traders are positioned, using primary sources.",
+    "Lecture du snapshot…": "Loading snapshot…",
+    "Méthode & sources": "Method and sources",
+    "Indicateurs de stress énergétique": "Energy stress indicators",
+    "Sources primaires, méthodes publiques, limites visibles.": "Primary sources, published methods and explicit limitations.",
+    "Retrouver les analyses sur l0g.fr": "Read our analysis on l0g.fr",
+    "Un outil de surveillance, pas un conseil en investissement.": "For monitoring only. No investment advice.",
+    "Donnée périmée · hors du score": "Stale reading · excluded from score",
+    "Indice composite de stress": "Composite stress index",
+    "Sous-indices": "Subindices",
+    "Contexte FX": "FX conditions",
+    "Positionnement": "Positioning",
+    "Positionnement (CFTC)": "Positioning (CFTC)",
+    "Live · sans clé": "Live data · no API key",
+    "Sources primaires": "Primary sources",
+    "Méthodologie": "Methodology",
+    "détendu": "low",
+    "normal": "normal",
+    "tendu": "elevated",
+    "crise": "crisis",
+    "n/d": "n/a",
+    "contrats": "contracts",
+    "% plein": "% full",
+    "Stocks brut US (hors SPR)": "US crude stocks (excl. SPR)",
+    "Spread Brent-WTI": "Brent–WTI spread",
+    "Stockage gaz Europe": "European gas storage",
+    "Day-ahead France": "France day-ahead",
+    "Day-ahead Allemagne (DE-LU)": "Germany day-ahead (DE-LU)",
+    "Net spéculatif WTI": "Net speculative WTI position",
+    "Net spéculatif NatGas": "Net speculative gas position",
+    "Part fossile mix France": "Fossil share of French power",
+    "Intensité CO2 France": "French carbon intensity",
+    "Intensité carbone UK": "UK carbon intensity",
+    "Brent, WTI, Henry Hub, stocks brut US": "Brent, WTI, Henry Hub, US crude stocks",
+    "stockage gaz Europe": "European gas storage",
+    "prix day-ahead FR/DE": "French and German day-ahead prices",
+    "positionnement WTI/NatGas": "WTI and natural gas positioning",
+    "mix + CO2 France": "French power mix and CO2",
+    "Frankfurter (BCE)": "Frankfurter (ECB)",
+    "EUR/USD (live front)": "EUR/USD (live)",
+    "gCO2/kWh (live front)": "gCO2/kWh (live)",
+    "score série = 70% niveau (z) + 30% momentum (z), mappés en 0-100 (logistique)": "The score combines 70% level and 30% momentum z-scores on a logistic scale from 0 to 100.",
+    "En attente de données.": "Waiting for data.",
+    "hors-ligne": "offline",
+    "snapshot d'exemple (données synthétiques) — remplacé par builder.py sur zen": "Sample snapshot with synthetic data. The production builder replaces it."
+  };
+  function tr(value) {
+    return english && typeof value === "string" && Object.hasOwn(labels, value) ? labels[value] : value;
+  }
+  function notice(value) {
+    if (!english || typeof value !== "string") return value;
+    return tr(value)
+      .replace(/source EIA quotidienne officielle différée, dernier point (.+) \((\d+) j\)/, "delayed official EIA daily price, latest reading $1 ($2 days old)")
+      .replace(/donnee figee, dernier point (.+) \((\d+) j, > (\d+) j\)/, "stale reading from $1 ($2 days old, limit $3 days)")
+      .replace("dernière observation commune absente, future ou périmée", "latest common observation missing, in the future or stale")
+      .replace(" indisponible:", " unavailable:");
+  }
+  if (english) {
+    document.documentElement.lang = "en";
+    document.title = "Energy market stress | l0g";
+    document.querySelector('meta[name="description"]').content = "Oil, gas, power and positioning indicators from the EIA, ENTSO-E, GIE, CFTC and ODRE.";
+    const shell = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    while (shell.nextNode()) {
+      const node = shell.currentNode;
+      const key = node.data.trim();
+      if (Object.hasOwn(labels, key)) node.data = node.data.replace(key, labels[key]);
+    }
+    document.querySelectorAll("[aria-label]").forEach(node => node.setAttribute("aria-label", tr(node.getAttribute("aria-label"))));
+    document.querySelectorAll('a[href="https://l0g.fr/"]').forEach(node => node.href = "https://l0g.fr/en/");
+    const toggle = document.querySelector("[data-language]");
+    toggle.href = "?lang=fr";
+    toggle.hreflang = toggle.lang = "fr";
+    toggle.textContent = "Français";
+  }
+
   var REGIME_COLOR = {
     "détendu": "var(--cool)", "normal": "var(--warm)",
     "tendu": "var(--hot)", "crise": "var(--crit)",
@@ -22,14 +110,14 @@
   function el(tag, cls, txt) {
     var e = document.createElement(tag);
     if (cls) e.className = cls;
-    if (txt != null) e.textContent = txt;
+    if (txt != null) e.textContent = tr(txt);
     return e;
   }
   function fmt(v, dp) {
     if (v == null || isNaN(v)) return "—";
     var n = Number(v);
     if (Math.abs(n) >= 100000) return (n / 1000).toFixed(0) + "k";
-    if (Math.abs(n) >= 1000) return n.toLocaleString("fr-FR", { maximumFractionDigits: 0 });
+    if (Math.abs(n) >= 1000) return n.toLocaleString(english ? "en-GB" : "fr-FR", { maximumFractionDigits: 0 });
     return n.toFixed(dp == null ? (Math.abs(n) >= 10 ? 1 : 2) : dp);
   }
   function regimeColor(r) { return REGIME_COLOR[r] || "var(--faint)"; }
@@ -56,13 +144,13 @@
     if (s.stale) node.classList.add("stale");
     if (opts.live) node.classList.add("live");
 
-    node.querySelector(".lbl").textContent = s.label;
+    node.querySelector(".lbl").textContent = tr(s.label);
     var badge = node.querySelector(".badge");
-    badge.textContent = s.regime || "info";
+    badge.textContent = tr(s.regime) || "info";
     badge.style.color = regimeColor(s.regime);
 
     node.querySelector(".value").textContent = fmt(s.value, opts.dp);
-    node.querySelector(".unit").textContent = s.unit ? " " + s.unit : "";
+    node.querySelector(".unit").textContent = s.unit ? " " + tr(s.unit) : "";
 
     // sparkline colorée par régime
     var svg = node.querySelector(".spark");
@@ -85,7 +173,7 @@
       var dir = s.direction || 1;
       var stressUp = (c * dir) > 0;
       chg.classList.add(stressUp ? "up" : "down");
-      var suffix = (s.chg_mode === "abs") ? (" " + (s.unit || "")) : "%";
+      var suffix = (s.chg_mode === "abs") ? (" " + (tr(s.unit) || "")) : "%";
       chg.textContent = (c > 0 ? "▲ +" : "▼ ") + Math.abs(c).toFixed(2) + suffix;
     } else { chg.textContent = ""; }
 
@@ -185,10 +273,15 @@
     var entries = Object.keys(sub).map(function (k) {
       return { k: k, s: sub[k] && sub[k].score, r: sub[k] && sub[k].regime };
     }).filter(function (e) { return e.s != null; });
-    if (!entries.length) return "En attente de données.";
+    if (!entries.length) return tr("En attente de données.");
     entries.sort(function (a, b) { return b.s - a.s; });
     var names = { petrole: "le pétrole", gaz: "le gaz", electricite: "l'électricité", positionnement: "le positionnement", contexte: "le change" };
     var top = entries[0], low = entries[entries.length - 1];
+    if (english) {
+      const namesEn = { petrole: "oil", gaz: "gas", electricite: "electricity", positionnement: "positioning", contexte: "FX" };
+      const explain = entry => namesEn[entry.k] + " (" + tr(entry.r) + ", " + entry.s + ")";
+      return "Most pressure from " + explain(top) + (low.k === top.k ? "." : ". Least from " + explain(low) + ".");
+    }
     var s = "Tension menée par " + names[top.k] + " (" + top.r + ", " + top.s + ")";
     if (low.k !== top.k) s += " ; " + names[low.k] + " " + low.r + " (" + low.s + ").";
     return s;
@@ -260,7 +353,7 @@
     var t = document.getElementById("snaptime");
     if (snap.generated) {
       var dt = new Date(snap.generated);
-      t.textContent = "snapshot " + dt.toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" }) + (snap.sample ? " · exemple" : "");
+      t.textContent = "snapshot " + dt.toLocaleString(english ? "en-GB" : "fr-FR", { dateStyle: "short", timeStyle: "short" }) + (snap.sample ? (english ? " · sample" : " · exemple") : "");
     }
 
     fetchLive(snap);
@@ -273,13 +366,17 @@
     left.appendChild(el("h2", null, "Méthodologie"));
     var m = snap.methodology || {};
     var p1 = el("p");
-    p1.textContent = "Chaque série est normalisée en z-score sur une fenêtre glissante d'environ "
+    p1.textContent = english
+      ? "Each series uses a rolling z-score over about " + (m.zscore_window || 252)
+        + " readings and momentum over " + (m.momentum_lag || 20) + " readings. "
+        + tr(m.blend || "") + " Storage and inventory scores are inverted because lower stocks imply more stress."
+      : "Chaque série est normalisée en z-score sur une fenêtre glissante d'environ "
       + (m.zscore_window || 252) + " points, combinée à un momentum (variation sur "
       + (m.momentum_lag || 20) + " points). " + (m.blend || "")
       + " Les séries de stockage et de stocks sont inversées (un niveau bas accroît le stress).";
     left.appendChild(p1);
     var p2 = el("p");
-    p2.appendChild(document.createTextNode("Régimes : "));
+    p2.appendChild(document.createTextNode(english ? "Levels · " : "Régimes : "));
     [["détendu", "var(--cool)", " <30 · "], ["normal", "var(--warm)", " 30–55 · "],
      ["tendu", "var(--hot)", " 55–75 · "], ["crise", "var(--crit)", " >75."]]
       .forEach(function (r) {
@@ -287,11 +384,12 @@
         p2.appendChild(b); p2.appendChild(document.createTextNode(r[2]));
       });
     p2.appendChild(document.createTextNode(
+      english ? " The composite weights oil at 30%, gas at 25%, electricity at 20%, positioning at 15% and FX at 10%." :
       " Composite = moyenne pondérée des sous-indices (pétrole 30, gaz 25, élec 20, positionnement 15, contexte 10)."));
     left.appendChild(p2);
     if (snap.notes && snap.notes.length) {
       var n = el("p", "note");
-      n.textContent = "⚠ " + snap.notes.join(" · ");
+      n.textContent = "⚠ " + snap.notes.map(notice).join(" · ");
       left.appendChild(n);
     }
     f.appendChild(left);
@@ -320,9 +418,9 @@
       var root = document.getElementById("root");
       root.innerHTML = "";
       var d = el("div", "err");
-      d.textContent = "Snapshot indisponible (" + e.message + "). Le builder n'a pas encore produit snapshot.json, ou le fichier n'est pas servi à la racine.";
+      d.textContent = english ? "Snapshot unavailable. Check that the data file has been published." : "Snapshot indisponible (" + e.message + "). Le builder n'a pas encore produit snapshot.json, ou le fichier n'est pas servi à la racine.";
       root.appendChild(d);
-      document.getElementById("snaptime").textContent = "hors-ligne";
+      document.getElementById("snaptime").textContent = tr("hors-ligne");
       document.getElementById("livedot").classList.remove("live");
     });
 })();
