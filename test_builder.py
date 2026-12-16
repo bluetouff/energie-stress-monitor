@@ -13,6 +13,11 @@ import builder
 
 class EiaOilFetchTest(unittest.TestCase):
     def setUp(self):
+        clock = mock.patch.object(builder, "datetime", wraps=datetime.datetime)
+        self.clock = clock.start()
+        self.addCleanup(clock.stop)
+        self.now = datetime.datetime(2026, 7, 28, 12, tzinfo=datetime.timezone.utc)
+        self.clock.now.return_value = self.now
         self.cache_dir = tempfile.TemporaryDirectory()
         self.previous_key = builder.EIA_KEY
         self.previous_cache_dir = builder.EIA_CACHE_DIR
@@ -65,6 +70,19 @@ class EiaOilFetchTest(unittest.TestCase):
             },
         }
 
+    @staticmethod
+    def history(series="RBRTE", age=1, count=900, end=datetime.date(2026, 7, 28)):
+        weekly = series == "WCESTUS1"
+        units = {"WCESTUS1": "MBBL", "RNGWHHD": "$/MMBTU"}.get(series, "$/BBL")
+        return {"response": {
+            "frequency": "weekly" if weekly else "daily",
+            "data": [
+                {"period": (end - datetime.timedelta(days=age + i * (7 if weekly else 1))).isoformat(),
+                 "series": series, "units": units, "value": str(75 + i % 5)}
+                for i in range(count)
+            ],
+        }}
+
     def test_native_route_validates_series_frequency_and_units(self):
         with mock.patch.object(builder, "http_json", return_value=self.payload()) as get:
             pairs = builder.fetch_eia_oil_spot("RBRTE", length=2)
@@ -84,9 +102,10 @@ class EiaOilFetchTest(unittest.TestCase):
         self.assertEqual(query["facets[series][]"], ["RBRTE"])
         self.assertEqual(query["data[0]"], ["value"])
         self.assertEqual(query["length"], ["2"])
+        self.assertEqual(query["end"], ["2026-07-28"])
 
     def test_cache_caps_network_calls_and_contains_no_key(self):
-        with mock.patch.object(builder, "http_json", return_value=self.payload()) as get:
+        with mock.patch.object(builder, "http_json", return_value=self.history()) as get:
             first = builder.fetch_eia_oil_spot("RBRTE")
             self.assertEqual(builder.EIA_FETCH_META["RBRTE"]["refresh_mode"], "network")
             second = builder.fetch_eia_oil_spot("RBRTE")
@@ -110,7 +129,7 @@ class EiaOilFetchTest(unittest.TestCase):
 
     def test_eia_timeout_retries_once_and_caches_the_official_response(self):
         timeout = builder.urllib.error.URLError(TimeoutError("timed out"))
-        with mock.patch.object(builder, "http_json", side_effect=[timeout, self.payload()]) as get:
+        with mock.patch.object(builder, "http_json", side_effect=[timeout, self.history()]) as get:
             points = builder.fetch_eia_oil_spot("RBRTE")
             self.assertEqual(points, builder.fetch_eia_oil_spot("RBRTE"))
         self.assertEqual(get.call_count, 2)
@@ -132,8 +151,9 @@ class EiaOilFetchTest(unittest.TestCase):
     def test_official_extremes_survive_collection_cache_and_scoring(self):
         # Historique synthétique de test + points EIA de septembre 2026 ayant
         # déclenché l'incident : le filtre MAD supprimait les derniers points.
+        self.clock.now.return_value = self.now.replace(month=9, day=16)
         start = datetime.date(2026, 7, 1)
-        pairs = [(start + datetime.timedelta(days=i), 75.0 + i % 5) for i in range(40)]
+        pairs = [(start + datetime.timedelta(days=i), 75.0 + i % 5) for i in range(-250, 40)]
         pairs += [(datetime.date(2026, 9, day), value) for day, value in (
             (9, 109.51), (10, 120.98), (11, 118.06), (14, 121.25), (15, 130.80),
         )]
@@ -162,7 +182,7 @@ class EiaOilFetchTest(unittest.TestCase):
                 "units": "$/BBL", "value": value,
             })
         with mock.patch.object(builder, "http_json", return_value=payload):
-            pairs = builder.fetch_eia_oil_spot("RWTC")
+            pairs = builder.fetch_eia_oil_spot("RWTC", length=10)
         self.assertEqual(pairs[-1], (datetime.date(2026, 7, 28), -37.63))
         self.assertEqual(len(pairs), 3)
 
@@ -174,9 +194,259 @@ class EiaOilFetchTest(unittest.TestCase):
             {"period": "2026-07-23", "value": "Infinity"},
         ]
         with mock.patch.object(builder, "http_json", return_value={"response": {"data": rows}}):
-            pairs = builder.fetch_eia_series("NG.RNGWHHD.D")
+            pairs = builder.fetch_eia_series("NG.RNGWHHD.D", length=23)
         self.assertEqual(len(pairs), 21)
         self.assertEqual(pairs[-1], (datetime.date(2026, 7, 21), 30.0))
+
+    def _brent_snapshot(self, previous, replies):
+        # Exécuter le chemin réel pétrole + cache sans aucun accès réseau.
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(builder, "load_previous", return_value={"series": previous}))
+            for name in ("fetch_wti", "fetch_eia_series", "fetch_gie_eu_storage", "fetch_entsoe_dayahead",
+                         "fetch_cftc_net", "fetch_odre_france"):
+                stack.enter_context(mock.patch.object(builder, name, side_effect=RuntimeError(
+                    "private detail https://example.invalid/?access=private")))
+            calls = stack.enter_context(mock.patch.object(builder, "http_json", side_effect=replies))
+            log = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            series, notes = builder.collect()
+        output = json.dumps([series, notes]) + log.getvalue()
+        self.assertNotIn("private", output)
+        self.assertNotIn("https:", output)
+        self.assertNotIn(builder.EIA_KEY, output)
+        return series, calls
+
+    def test_v2_without_query_proof_checked_once_then_cached_for_four_hours(self):
+        path = builder._eia_cache_path("RBRTE")
+        old_pairs = [(row["period"], row["value"]) for row in self.history(age=8)["response"]["data"]]
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump({"schema": builder.EIA_CACHE_SCHEMA, "series": "RBRTE",
+                       "checked_at": self.now.isoformat(), "pairs": old_pairs}, handle)
+        current, calls = self._brent_snapshot({}, [self.history()])
+        self.assertEqual(calls.call_count, 1)
+        self.assertEqual(current["brent"]["date"], "2026-07-27")
+        self.assertEqual(current["brent"]["source_check_status"], "not-required")
+        self.clock.now.return_value = self.now + datetime.timedelta(hours=3, minutes=59)
+        cached, calls = self._brent_snapshot(current, [])
+        self.assertEqual(calls.call_count, 0)
+        self.assertEqual(cached["brent"]["source_refresh_mode"], "cache")
+        self.assertEqual(cached["brent"]["source_checked_at"], current["brent"]["source_checked_at"])
+        self.assertFalse(cached["brent"]["fallback_used"])
+        self.clock.now.return_value = self.now + datetime.timedelta(hours=4)
+        updated, calls = self._brent_snapshot(cached, [self.history()])
+        self.assertEqual(calls.call_count, 1)
+        self.assertEqual(updated["brent"]["source_refresh_mode"], "network")
+
+    def test_slow_publication_confirmed_without_extending_observation_age(self):
+        current, calls = self._brent_snapshot({}, [self.history(age=8), self.history(age=8, count=30)])
+        checks = [urllib.parse.parse_qs(urllib.parse.urlsplit(c.args[0]).query) for c in calls.call_args_list]
+        self.assertEqual([q["length"][0] for q in checks], ["900", "30"])
+        self.assertEqual([q["end"][0] for q in checks], ["2026-07-28", "2026-07-28"])
+        self.clock.now.return_value = self.now + datetime.timedelta(hours=2)
+        cached, calls = self._brent_snapshot(current, [])
+        self.assertEqual(calls.call_count, 0)
+        for row in [current["brent"], cached["brent"]]:
+            self.assertEqual(row["source_check_status"], "confirmed")
+            self.assertEqual(row["source_history_date"], "2026-07-20")
+            self.assertEqual(row["source_recent_date"], row["source_history_date"])
+            self.assertEqual(row["quality_status"], "official-delayed")
+            self.assertFalse(row["fallback_used"])
+            self.assertEqual(row["age_days"], 8)
+
+    def test_one_unavailable_probe_does_not_invalidate_complete_verified_history(self):
+        current, calls = self._brent_snapshot({}, [self.history(age=4), TimeoutError("private detail")])
+        self.assertEqual(calls.call_count, 2)
+        self.assertEqual(calls.call_args.kwargs["timeout"], min(builder.HTTP_TIMEOUT, 5))
+        cached, calls = self._brent_snapshot(current, [])
+        self.assertEqual(calls.call_count, 0)
+        for row in [current["brent"], cached["brent"]]:
+            self.assertEqual(row["source_check_status"], "unavailable")
+            self.assertIsNone(row["source_recent_date"])
+            self.assertEqual(row["quality_status"], "official-delayed")
+            self.assertFalse(row["fallback_used"])
+
+    def test_disagreeing_windows_never_join_or_replace_an_existing_cache(self):
+        current, _ = self._brent_snapshot({}, [self.history(age=7), self.history(age=7, count=30)])
+        path = builder._eia_cache_path("RBRTE")
+        with open(path, "rb") as handle:
+            before = handle.read()
+        self.clock.now.return_value = self.now + datetime.timedelta(hours=5)
+        conflict, calls = self._brent_snapshot(current, [self.history(age=6), self.history(age=1, count=30)])
+        self.assertEqual(calls.call_count, 2)
+        repeated, calls = self._brent_snapshot(conflict, [])
+        self.assertEqual(calls.call_count, 0)
+        for row in [conflict["brent"], repeated["brent"]]:
+            self.assertEqual(row["date"], "2026-07-21")
+            self.assertEqual(row["source_history_date"], "2026-07-22")
+            self.assertEqual(row["source_recent_date"], "2026-07-27")
+            self.assertEqual(row["source_checked_at"], current["brent"]["source_checked_at"])
+            self.assertEqual(row["source_check_status"], "divergent")
+            self.assertEqual(row["quality_status"], "cached-current")
+            self.assertTrue(row["fallback_used"])
+        with open(path, "rb") as handle:
+            self.assertEqual(handle.read(), before)
+        self.clock.now.return_value += datetime.timedelta(hours=4)
+        restored, calls = self._brent_snapshot(repeated, [self.history()])
+        self.assertEqual(calls.call_count, 1)
+        self.assertEqual(restored["brent"]["quality_status"], "nominal")
+        self.assertFalse(restored["brent"]["fallback_used"])
+
+    def test_same_tip_but_different_vintage_without_prior_history_is_unavailable(self):
+        conflicting = self.history(age=6, count=30)
+        conflicting["response"]["data"][4]["value"] = "23"
+        current, calls = self._brent_snapshot({}, [self.history(age=6), conflicting])
+        self.assertEqual(calls.call_count, 2)
+        row = current["brent"]
+        self.assertEqual(row["quality_status"], "unavailable")
+        self.assertEqual(row["source_check_status"], "divergent")
+        self.assertIsNone(row["score"])
+        self.assertIsNone(builder._read_eia_cache("RBRTE"))
+
+    def test_cache_and_snapshot_are_independent_guards_against_regression(self):
+        current, _ = self._brent_snapshot({}, [self.history(age=2)])
+        newest = dict(current["brent"], date="2026-07-27")
+        cached, calls = self._brent_snapshot({"brent": newest}, [])
+        self.assertEqual(calls.call_count, 0)
+        self.assertEqual(cached["brent"]["date"], newest["date"])
+        self.assertEqual(cached["brent"]["source_check_status"], "regressed")
+        self.clock.now.return_value += datetime.timedelta(hours=4)
+        for prev, expected in [({}, "2026-07-26"), (cached, "2026-07-27")]:
+            result, calls = self._brent_snapshot(prev, [self.history(age=3), self.history(age=3, count=30)])
+            self.assertEqual(calls.call_count, 2)
+            self.assertEqual(result["brent"]["source_check_status"], "regressed")
+            self.assertEqual(result["brent"]["date"], expected)
+            self.assertTrue(result["brent"]["fallback_used"])
+        self.assertEqual(builder._read_eia_cache("RBRTE")[1][-1][0].isoformat(), "2026-07-26")
+
+    def test_failed_refresh_uses_verified_cache_and_sanitises_exception_text(self):
+        first, _ = self._brent_snapshot({}, [self.history()])
+        first.update({"co2_fr": {"date": "2026-07-28", "source_warning": "private text"}})
+        self.clock.now.return_value += datetime.timedelta(hours=5)
+        result, calls = self._brent_snapshot(first, [RuntimeError("https://example.invalid/?access=private")])
+        self.assertEqual(calls.call_count, 1)
+        self.assertEqual(result["brent"]["quality_status"], "cached-current")
+        self.assertEqual(result["brent"]["source_checked_at"], first["brent"]["source_checked_at"])
+        self.assertTrue(result["co2_fr"]["fallback_used"])
+
+    def test_incident_ttl_starts_at_failure_and_never_renews_success(self):
+        first, _ = self._brent_snapshot({}, [self.history()])
+        self.clock.now.return_value += datetime.timedelta(hours=5)
+        failure, calls = self._brent_snapshot(first, [TimeoutError(), TimeoutError()])
+        self.assertEqual([call.kwargs["timeout"] for call in calls.call_args_list],
+                         [min(10, builder.HTTP_TIMEOUT), min(5, builder.HTTP_TIMEOUT)])
+        self.assertEqual(failure["brent"]["source_check_status"], "unavailable")
+        self.assertEqual(failure["brent"]["source_check_at"], "2026-07-28T17:00:00Z")
+        self.clock.now.return_value += datetime.timedelta(hours=3, minutes=59)
+        cached, calls = self._brent_snapshot(failure, [])
+        self.assertEqual(calls.call_count, 0)
+        self.assertEqual(cached["brent"]["source_check_at"], failure["brent"]["source_check_at"])
+        self.assertEqual(cached["brent"]["source_checked_at"], first["brent"]["source_checked_at"])
+        self.assertTrue(cached["brent"]["fallback_used"])
+        self.clock.now.return_value += datetime.timedelta(minutes=1)
+        recovered, calls = self._brent_snapshot(cached, [self.history()])
+        self.assertEqual(calls.call_count, 1)
+        self.assertFalse(recovered["brent"]["fallback_used"])
+
+    def test_retry_next_cycle_if_missing_or_fallback_expires_during_incident(self):
+        missing, _ = self._brent_snapshot({}, [RuntimeError()])
+        self.clock.now.return_value += datetime.timedelta(minutes=30)
+        current, calls = self._brent_snapshot(missing, [self.history(age=10), self.history(age=10, count=30)])
+        self.assertEqual(calls.call_count, 2)
+        self.clock.now.return_value += datetime.timedelta(hours=11)
+        failure, calls = self._brent_snapshot(current, [RuntimeError()])
+        self.assertEqual(calls.call_count, 1)
+        self.assertEqual(failure["brent"]["quality_status"], "cached-current")
+        self.clock.now.return_value += datetime.timedelta(minutes=30)
+        recovered, calls = self._brent_snapshot(failure, [self.history()])
+        self.assertEqual(calls.call_count, 1)
+        self.assertEqual(recovered["brent"]["quality_status"], "nominal")
+
+    def test_budget_reduces_timeout_then_stops_new_connections_and_keeps_fallback(self):
+        first, _ = self._brent_snapshot({}, [self.history()])
+        self.clock.now.return_value += datetime.timedelta(hours=5)
+        times = iter([100, 249.5])
+        with mock.patch.object(builder, "monotonic", side_effect=lambda: next(times, 250)), \
+                mock.patch.object(builder._OPENER, "open", side_effect=TimeoutError()) as request, \
+                mock.patch.object(builder, "load_previous", return_value={"series": first}), \
+                contextlib.redirect_stderr(io.StringIO()):
+            series, notes = builder.collect()
+        self.assertEqual(request.call_count, 1)
+        self.assertEqual(request.call_args.kwargs["timeout"], 0.5)
+        self.assertEqual(series["brent"]["quality_status"], "cached-current")
+        self.assertTrue(notes)
+        self.assertIsNone(builder._HTTP_DEADLINE)
+
+    def test_seriesid_stocks_and_henry_hub_observation_age_not_retrieval_date(self):
+        for name, code, limit in [("henry_hub", "RNGWHHD", 7), ("crude_stocks_us", "WCESTUS1", 10)]:
+            series_id = builder.EIA_SERIES[name]
+            with self.subTest(name=name):
+                with mock.patch.object(builder, "http_json", return_value=self.history(code, limit)) as get:
+                    pairs = builder.fetch_eia_series(series_id)
+                    self.assertEqual(get.call_count, 1)
+                row = {name: {"date": pairs[-1][0].isoformat(), "score": 55}}
+                builder.annotate_eia_provenance(row, [])
+                self.assertEqual(row[name]["age_days"], limit)
+                self.assertFalse(row[name]["stale"])
+                self.assertEqual(row[name]["quality_status"], "nominal")
+                self.assertEqual(row[name]["source_check_status"], "not-required")
+                # Le lendemain, l'EIA confirme le même historique officiel.
+                self.clock.now.return_value = self.now + datetime.timedelta(days=1)
+                replies = [self.history(code, limit), self.history(code, limit, count=30)]
+                with mock.patch.object(builder, "http_json", side_effect=replies) as get:
+                    pairs = builder.fetch_eia_series(series_id)
+                self.assertEqual(get.call_count, 2)
+                for call, count in zip(get.call_args_list, ["900", "30"]):
+                    url = urllib.parse.urlsplit(call.args[0])
+                    self.assertTrue(url.path.endswith("/seriesid/" + series_id))
+                    query = urllib.parse.parse_qs(url.query)
+                    self.assertEqual(query["length"], [count])
+                    self.assertEqual(query["end"], ["2026-07-29"])
+                row = {name: {"date": pairs[-1][0].isoformat(), "score": 55}}
+                builder.annotate_eia_provenance(row, [])
+                self.assertEqual(row[name]["age_days"], limit + 1)
+                self.assertEqual(row[name]["quality_status"], "stale")
+                self.assertTrue(row[name]["stale"])
+                self.assertFalse(row[name]["fallback_used"])
+                self.assertEqual(row[name]["source_check_status"], "confirmed")
+                self.assertIsNone(builder.composite(row)[0]["score"])
+                self.clock.now.return_value = self.now
+
+    def test_seriesid_optional_descriptors_do_not_prevent_collection(self):
+        for series, code, unit, frequency in [
+            ("PET.WCESTUS1.W", "WCESTUS1", "Thousand Barrels", "W"),
+            ("NG.RNGWHHD.D", "RNGWHHD", "Dollars per Million Btu", "D"),
+        ]:
+            response = self.history(code)["response"]
+            response["frequency"] = frequency
+            response["data"][0]["units"] = unit
+            response["data"][1].pop("series")
+            response["data"][2].pop("units")
+            with mock.patch.object(builder, "http_json", return_value={"response": response}):
+                self.assertEqual(len(builder.fetch_eia_series(series)), 900)
+
+    def test_rejects_bad_eia_responses_and_request_sizes_before_caching(self):
+        bad = self.history()
+        bad["response"]["data"][0]["period"] = "2026-07-29"
+        conflict = self.history()
+        conflict["response"]["data"][0]["period"] = conflict["response"]["data"][1]["period"]
+        for payload in [bad, conflict, self.history(count=20), self.history(count=901)]:
+            with mock.patch.object(builder, "http_json", return_value=payload):
+                with self.assertRaises(ValueError):
+                    builder.fetch_brent()
+        self.assertIsNone(builder._read_eia_cache("RBRTE"))
+        for field in ("frequency", "series", "units"):
+            payload = self.history("RNGWHHD")
+            target = payload["response"] if field == "frequency" else payload["response"]["data"][0]
+            target[field] = "unexpected"
+            with mock.patch.object(builder, "http_json", return_value=payload):
+                with self.assertRaises((ValueError, RuntimeError)):
+                    builder.fetch_eia_series("NG.RNGWHHD.D")
+        with mock.patch.object(builder, "http_json") as get:
+            for length in (0, 901, True, 2.5):
+                with self.assertRaises(ValueError):
+                    builder.fetch_eia_oil_spot("RBRTE", length)
+            with self.assertRaises(ValueError):
+                builder.fetch_eia_series("UNKNOWN")
+            get.assert_not_called()
 
     def write_legacy_cache(self):
         path = builder._eia_cache_path("RBRTE")
@@ -190,7 +460,7 @@ class EiaOilFetchTest(unittest.TestCase):
 
     def test_recent_legacy_cache_is_refetched_instead_of_relabelled(self):
         path = self.write_legacy_cache()
-        with mock.patch.object(builder, "http_json", return_value=self.payload()) as get:
+        with mock.patch.object(builder, "http_json", return_value=self.history()) as get:
             pairs = builder.fetch_eia_oil_spot("RBRTE")
         self.assertEqual(get.call_count, 1)
         self.assertEqual(pairs[-1][0], datetime.date(2026, 7, 27))
@@ -225,7 +495,7 @@ class OilProvenanceTest(unittest.TestCase):
             "wti": {"date": point, "stale": False},
         }
         notes = []
-        builder.annotate_oil_provenance(series, notes)
+        builder.annotate_eia_provenance(series, notes)
 
         self.assertEqual(series["brent"]["quality_status"], "official-delayed")
         self.assertIn("source EIA quotidienne officielle différée", series["wti"]["source_warning"])
@@ -239,7 +509,7 @@ class OilProvenanceTest(unittest.TestCase):
         today = datetime.datetime.now(datetime.timezone.utc).date()
         point = (today - datetime.timedelta(days=2)).isoformat()
         series = {"brent": {"date": point, "stale": False}}
-        builder.annotate_oil_provenance(series, [])
+        builder.annotate_eia_provenance(series, [])
 
         self.assertEqual(series["brent"]["quality_status"], "nominal")
         self.assertIsNone(series["brent"]["source_warning"])
@@ -255,7 +525,7 @@ class OilProvenanceTest(unittest.TestCase):
                 "source_warning": warning,
             },
         }
-        builder.annotate_oil_provenance(series, [])
+        builder.annotate_eia_provenance(series, [])
 
         self.assertEqual(series["brent"]["quality_status"], "cached-current")
         self.assertEqual(series["brent"]["source_warning"], warning)
@@ -263,6 +533,35 @@ class OilProvenanceTest(unittest.TestCase):
 
 
 class CachedFallbackTest(unittest.TestCase):
+    def test_coverage_matches_contributors_without_information_only_series(self):
+        comp, sub = builder.composite({
+            "brent": {"score": 60, "stale": True},
+            "crude_stocks_us": {"score": 45},
+            "elec_fr": {"score": 0, "quality_status": "cached-current"},
+            "elec_de": {"score": 60},
+            "fossil_share_fr": {"score": None},
+            "co2_fr": {"score": None},
+            "henry_hub": {"score": 55, "stale": True},
+            "cftc_natgas_net": {"score": None},
+        })
+        self.assertEqual(sub["petrole"]["included"], ["crude_stocks_us"])
+        self.assertEqual(sub["petrole"]["score"], 45)
+        self.assertEqual(sub["electricite"]["expected"], ["elec_fr", "elec_de"])
+        self.assertEqual(sub["electricite"]["included"], ["elec_fr", "elec_de"])
+        self.assertEqual(sub["electricite"]["score"], 30)
+        self.assertEqual(sub["gaz"]["included"], [])
+        self.assertEqual(sub["positionnement"]["included"], [])
+        self.assertNotIn("included", sub["contexte"])
+        self.assertEqual(sum(len(row.get("expected", [])) for row in sub.values()), 10)
+        self.assertEqual(comp["score"], 39)
+
+    def test_future_observation_never_reenters_score_as_cached_current(self):
+        tomorrow = datetime.datetime.now(datetime.timezone.utc).date() + datetime.timedelta(days=1)
+        fallback = builder.cached_fallback({"date": tomorrow.isoformat(), "score": 50}, "offline", 10)
+        self.assertTrue(fallback["stale"])
+        self.assertTrue(fallback["fallback_used"])
+        self.assertIsNone(builder.composite({"brent": fallback})[0]["score"])
+
     def test_current_cached_value_remains_eligible(self):
         today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
         fallback = builder.cached_fallback(

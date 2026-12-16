@@ -1,0 +1,31 @@
+[Unit]
+Description=Compare energy observation dates with FRED
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=energie
+Group=energie
+ExecStart=/usr/bin/python3 -I -B /opt/energie/energy_watch.py
+StateDirectory=energie-watch
+StateDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=45
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

@@ -338,16 +338,25 @@ jambes (prix day-ahead FR + DE-LU) et entre pleinement dans le composite.
 - **Permission refusée sur `/etc/energie/env`** : vérifier que le **dossier** `/etc/energie`
   est bien `root:energie 750` (sinon le service ne peut pas traverser jusqu'au fichier).
 - **Pétrole inchangé pendant plusieurs jours** : le WTI et le Brent viennent exclusivement
-  du spot quotidien officiel EIA. Une fréquence `daily` décrit la granularité des points,
-  pas une promesse de publication chaque jour calendaire. Le snapshot expose `tip_source`,
-  `source_series`, `source_checked_at`, `source_refresh_mode` et `age_days`. Après trois
-  jours, `quality_status=official-delayed` rend le retard visible ; après dix jours par
-  défaut, le point devient `stale` et sort du score. Diagnostic :
-  `journalctl -u energie-snapshot.service | grep -iE 'EIA|donnee figee'`.
-- **Contrôler la charge EIA** : `ENERGIE_EIA_MIN_REFRESH_SECONDS=14400` plafonne chaque
-  série à six contrôles réseau par jour. Garder ce réglage en production. Une erreur ne
-  déclenche aucun retry dans le même cycle ; le snapshot précédent prend le relais avec
-  son statut de qualité explicite.
+  du spot quotidien officiel EIA. L’historique demandé s’arrête à la date UTC du calcul.
+  Au-delà de trois jours, le moniteur compare aussi les derniers points à une fenêtre
+  de 30 observations de la même série. Un différé de publication maintient le prix dans
+  le score jusqu’à dix jours inclus. Une divergence ou un recul de la date interdit
+  de remplacer le dernier historique validé. La série Henry Hub reste admissible sept
+  jours et les stocks américains de brut dix jours, même si la source répond normalement.
+- **Lire la qualité**. Chaque série EIA distingue la date de l’observation, la dernière
+  collecte réussie et le dernier contrôle. `official-delayed` indique un décalage
+  de publication. `fallback_used` signale la réutilisation après incident. Un cache
+  encore valable lors du cycle normal ne constitue pas un repli. Les listes
+  `expected` et `included` détaillent la couverture de chaque famille du composite.
+- **Vérifier les dates**. Un contrôle séparé rapproche les dates du Brent, du WTI
+  et de Henry Hub des séries FRED [DCOILBRENTEU](https://fred.stlouisfed.org/series/DCOILBRENTEU),
+  [DCOILWTICO](https://fred.stlouisfed.org/series/DCOILWTICO) et
+  [DHHNGSP](https://fred.stlouisfed.org/series/DHHNGSP). Ces observations ne sont
+  jamais injectées dans le calcul.
+- **Limiter la charge EIA**. L’historique est réutilisé pendant quatre heures après
+  validation. La vérification courte reste conditionnelle. Seul un délai de transport
+  dépassé lors de la requête principale autorise une seconde tentative immédiate.
 - **ENTSO-E HTTP 400 « larger than maximum allowed period 'P1Y' »** : la fenêtre demandée
   dépasse 1 an. Le builder borne à 360 jours (`fetch_entsoe_dayahead(days=360)`).
 - **« réponse trop volumineuse »** : `MAX_BYTES` (24 Mo) trop bas pour un gros XML ENTSO-E.

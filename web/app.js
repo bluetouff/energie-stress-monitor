@@ -75,6 +75,14 @@
       .replace(/source EIA quotidienne officielle différée, dernier point (.+) \((\d+) j\)/, "delayed official EIA daily price, latest reading $1 ($2 days old)")
       .replace(/donnee figee, dernier point (.+) \((\d+) j, > (\d+) j\)/, "stale reading from $1 ($2 days old, limit $3 days)")
       .replace("dernière observation commune absente, future ou périmée", "latest common observation missing, in the future or stale")
+      .replace("les fenêtres EIA divergent", "EIA observation windows disagree")
+      .replace("l’historique EIA a reculé", "EIA history ends earlier than before")
+      .replace("historique EIA indisponible", "EIA history unavailable")
+      .replace("ancien snapshot EIA filtré non réutilisable, nouvelle collecte requise", "previous data cannot be reused, fresh EIA data required")
+      .replace(/observation EIA hors délai \((\d+) j, seuil (\d+) j\)/, "EIA observation too old ($1 days old, limit $2 days)")
+      .replace(/dernier point (.+) réutilisé comme encore courant \((\d+) j, seuil (\d+) j\)/, "last valid reading from $1 retained ($2 days old, limit $3 days)")
+      .replace("reprise d’un historique pétrole vérifié", "last verified oil history retained")
+      .replace("collecte non validée", "data collection failed validation")
       .replace(" indisponible:", " unavailable:");
   }
   if (english) {
@@ -137,6 +145,49 @@
   }
 
   // -- rendu d'une carte série ----------------------------------------------
+  function readingState(s) {
+    if (s.quality_status === "unavailable" || s.quality_status === "invalidated")
+      return english ? "Unavailable · excluded from score" : "Indisponible · hors du score";
+    if (s.stale || s.quality_status === "stale") return tr("Donnée périmée · hors du score");
+    if (s.fallback_used || s.quality_status === "cached-current")
+      return english ? "Last valid reading retained" : "Dernière observation valide conservée";
+    if (s.quality_status === "official-delayed")
+      return english ? "Delayed EIA release" : "Publication EIA différée";
+    return "";
+  }
+
+  function coverage(panel, snap, names) {
+    var rows = [], used = 0, expected = 0;
+    for (var key of ["petrole", "gaz", "electricite", "positionnement"]) {
+      var group = (snap.subindices || {})[key];
+      if (!group || !Array.isArray(group.expected) || !Array.isArray(group.included)) return;
+      var keys = new Set(group.expected), included = new Set(group.included);
+      if (!keys.size || keys.size !== group.expected.length || included.size !== group.included.length
+          || group.included.some(function (name) { return !keys.has(name); })) return;
+      expected += keys.size;
+      used += included.size;
+      var excluded = group.expected.filter(function (name) { return !included.has(name); });
+      var row = el("div", excluded.length ? "partial" : "");
+      row.appendChild(el("span", null, names[key]));
+      row.appendChild(el("b", null, included.size + "/" + keys.size));
+      if (excluded.length) {
+        row.appendChild(el("small", null, (english ? "Excluded · " : "Hors calcul · ")
+          + excluded.map(function (name) {
+            var s = (snap.series || {})[name];
+            return (s && tr(s.label)) || name;
+          }).join(", ")));
+      }
+      rows.push(row);
+    }
+    var box = el("details", "coverage");
+    if (used < expected) box.open = true;
+    box.appendChild(el("summary", null, english
+      ? used + " of " + expected + " series in the score"
+      : used + " séries sur " + expected + " dans le score"));
+    rows.forEach(function (row) { box.appendChild(row); });
+    panel.appendChild(box);
+  }
+
   function renderCard(s, opts) {
     opts = opts || {};
     var tpl = document.getElementById("tpl-card");
@@ -188,10 +239,8 @@
       node.querySelector(".meta").appendChild(dnode);
     }
 
-    if (s.stale) {
-      var tag = el("span", "stale-tag", "Donnée périmée · hors du score");
-      node.appendChild(tag);
-    }
+    var state = readingState(s);
+    if (state) node.appendChild(el("span", "stale-tag", state));
     return node;
   }
 
@@ -249,8 +298,8 @@
     // carte rails
     var d = el("div", "drivers");
     d.appendChild(el("h2", null, "Sous-indices"));
-    var order = ["petrole", "gaz", "electricite", "positionnement", "contexte"];
-    var names = { petrole: "Pétrole", gaz: "Gaz", electricite: "Électricité", positionnement: "Positionnement", contexte: "Contexte FX" };
+    var order = ["petrole", "gaz", "electricite", "positionnement"];
+    var names = { petrole: "Pétrole", gaz: "Gaz", electricite: "Électricité", positionnement: "Positionnement" };
     order.forEach(function (k) {
       var v = sub[k] || {};
       var rail = el("div", "rail");
@@ -265,6 +314,7 @@
       rail.appendChild(el("div", "val", sv == null ? "—" : sv));
       d.appendChild(rail);
     });
+    coverage(d, snap, names);
     hero.appendChild(d);
     return hero;
   }
@@ -329,7 +379,7 @@
   // -- assemblage ------------------------------------------------------------
   function render(snap) {
     var root = document.getElementById("root");
-    root.innerHTML = "";
+    root.replaceChildren();
     root.appendChild(renderHero(snap));
 
     root.appendChild(section("Pétrole", ["brent", "wti", "brent_wti_spread", "crude_stocks_us"], snap, "petrole"));
@@ -384,8 +434,8 @@
         p2.appendChild(b); p2.appendChild(document.createTextNode(r[2]));
       });
     p2.appendChild(document.createTextNode(
-      english ? " The composite weights oil at 30%, gas at 25%, electricity at 20%, positioning at 15% and FX at 10%." :
-      " Composite = moyenne pondérée des sous-indices (pétrole 30, gaz 25, élec 20, positionnement 15, contexte 10)."));
+      english ? " The score uses relative weights of 30 for oil, 25 for gas, 20 for power and 15 for positioning. Only groups with a score count. The exchange rate is shown for context." :
+      " Le calcul attribue un poids de 30 au pétrole, de 25 au gaz, de 20 à l’électricité et de 15 au positionnement. Seules les familles disposant d’un score entrent dans la moyenne. Le change reste indicatif."));
     left.appendChild(p2);
     if (snap.notes && snap.notes.length) {
       var n = el("p", "note");
@@ -416,9 +466,9 @@
     .then(render)
     .catch(function (e) {
       var root = document.getElementById("root");
-      root.innerHTML = "";
+      root.replaceChildren();
       var d = el("div", "err");
-      d.textContent = english ? "Snapshot unavailable. Check that the data file has been published." : "Snapshot indisponible (" + e.message + "). Le builder n'a pas encore produit snapshot.json, ou le fichier n'est pas servi à la racine.";
+      d.textContent = english ? "Snapshot unavailable. Check that the data file has been published." : "Données indisponibles. La dernière publication n’a pas pu être lue.";
       root.appendChild(d);
       document.getElementById("snaptime").textContent = tr("hors-ligne");
       document.getElementById("livedot").classList.remove("live");

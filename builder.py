@@ -35,6 +35,7 @@ import urllib.error
 import tempfile
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta, date
+from time import monotonic
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -43,6 +44,9 @@ from datetime import datetime, timezone, timedelta, date
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT_PATH = os.environ.get("ENERGIE_OUT", os.path.join(HERE, "web", "snapshot.json"))
 HTTP_TIMEOUT = int(os.environ.get("ENERGIE_TIMEOUT", "25"))
+# Marge pour terminer le calcul et l'écriture avant TimeoutStartSec=180.
+HTTP_BUDGET_SECONDS = 150
+_HTTP_DEADLINE = None
 USER_AGENT = "l0g-energie-monitor/1.0 (+https://l0g.fr)"
 
 # Clés (jamais loggées, jamais écrites dans le snapshot)
@@ -85,15 +89,6 @@ WEIGHTS = {
 # Utilitaires HTTP / parsing
 # ---------------------------------------------------------------------------
 
-def _safe_err(e):
-    """Message d'erreur sans jamais divulguer une clé."""
-    s = str(e)
-    for secret in (EIA_KEY, GIE_KEY, ENTSOE_TOKEN):
-        if secret:
-            s = s.replace(secret, "***")
-    return s
-
-
 MAX_BYTES = 24 * 1024 * 1024  # plafond de lecture (anti-DoS ; XML ENTSO-E DE-LU volumineux)
 
 
@@ -112,6 +107,11 @@ def http_get(url, headers=None, timeout=HTTP_TIMEOUT):
     if not url.lower().startswith("https://"):
         raise urllib.error.URLError("URL non-HTTPS refusée: %s" % url)
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(headers or {})})
+    if _HTTP_DEADLINE is not None:
+        remaining = _HTTP_DEADLINE - monotonic()
+        if remaining <= 0:
+            raise TimeoutError("délai de collecte écoulé")
+        timeout = min(timeout, remaining)
     with _OPENER.open(req, timeout=timeout) as r:
         data = r.read(MAX_BYTES + 1)
         if len(data) > MAX_BYTES:
@@ -125,7 +125,7 @@ def http_json(url, headers=None, timeout=HTTP_TIMEOUT):
 
 def _eia_json(url):
     try:
-        return http_json(url)
+        return http_json(url, timeout=min(10, HTTP_TIMEOUT))
     except urllib.error.URLError as error:
         if not isinstance(error.reason, TimeoutError):
             raise
@@ -233,6 +233,49 @@ def abs_change(values, lag):
 # Ils doivent être reconstruits depuis la source, jamais simplement réétiquetés.
 EIA_CACHE_SCHEMA = "l0g-energie/eia-cache/v2"
 EIA_DATA_POLICY = "official-unfiltered-v1"
+EIA_QUERY_POLICY = "utc-end-tail-v1"
+EIA_HISTORY = 900
+EIA_TAIL = 30
+EIA_SERIES = {"henry_hub": "NG.RNGWHHD.D", "crude_stocks_us": "PET.WCESTUS1.W"}
+
+
+def _eia_day(value):
+    """Les routes EIA attendent des jours calendaires, sans heure."""
+    if not isinstance(value, str) or len(value) != 10:
+        return None
+    day = iso_to_date(value)
+    return day if day and day.isoformat() == value else None
+
+
+def _utc_stamp(value):
+    try:
+        stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return stamp.astimezone(timezone.utc) if stamp.tzinfo else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def _iso(stamp):
+    return stamp.isoformat().replace("+00:00", "Z")
+
+
+def _sorted_eia_pairs(pairs, end):
+    """Aucune duplication de poids, extrapolation ou suppression d'extrême."""
+    points = {}
+    for day, value in pairs:
+        if day > end or (day in points and points[day] != value):
+            raise ValueError("date future ou observation EIA contradictoire")
+        points[day] = value
+    return sorted(points.items())
+
+
+def _check_fields(status, checked_at, history=None, recent=None):
+    return {
+        "source_check_status": status,
+        "source_check_at": _iso(checked_at),
+        "source_history_date": history.isoformat() if history else None,
+        "source_recent_date": recent.isoformat() if recent else None,
+    }
 
 
 def _eia_cache_path(series_id):
@@ -251,34 +294,43 @@ def _read_eia_cache(series_id):
             cached = json.load(handle)
         if cached.get("schema") != EIA_CACHE_SCHEMA or cached.get("series") != series_id:
             return None
-        checked_at = datetime.fromisoformat(
-            str(cached.get("checked_at", "")).replace("Z", "+00:00"))
-        if checked_at.tzinfo is None:
+        checked_at = _utc_stamp(cached.get("checked_at"))
+        if not checked_at or checked_at > datetime.now(timezone.utc):
             return None
         pairs = []
         for item in cached.get("pairs") or []:
             if not isinstance(item, list) or len(item) != 2:
                 return None
-            day = iso_to_date(item[0])
-            value = fnum(item[1])
+            day = _eia_day(item[0])
+            value = None if isinstance(item[1], bool) else fnum(item[1])
             if not day or value is None or not math.isfinite(value):
                 return None
             pairs.append((day, value))
-        if not pairs:
+        pairs = _sorted_eia_pairs(pairs, checked_at.date())
+        if not ZSCORE_WINDOW + MOMENTUM_LAG <= len(pairs) <= EIA_HISTORY:
             return None
-        pairs.sort(key=lambda item: item[0])
-        return checked_at.astimezone(timezone.utc), pairs
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        # Un v2 antérieur reste un garde-fou contre une régression, mais ne
+        # dispense pas de la première requête bornée après déploiement.
+        status = cached.get("source_check_status")
+        check = None
+        if cached.get("query_policy") == EIA_QUERY_POLICY and status in (
+                "not-required", "confirmed", "unavailable"):
+            tip = pairs[-1][0]
+            check = _check_fields(status, checked_at, tip, tip if status == "confirmed" else None)
+        return checked_at, pairs, check
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError):
         return None
 
 
-def _write_eia_cache(series_id, pairs, checked_at):
+def _write_eia_cache(series_id, pairs, checked_at, status):
     """Écrit atomiquement des données publiques EIA, sans URL ni clé API."""
     os.makedirs(EIA_CACHE_DIR, mode=0o750, exist_ok=True)
     payload = {
         "schema": EIA_CACHE_SCHEMA,
         "series": series_id,
-        "checked_at": checked_at.isoformat().replace("+00:00", "Z"),
+        "checked_at": _iso(checked_at),
+        "query_policy": EIA_QUERY_POLICY,
+        "source_check_status": status,
         "pairs": [[day.isoformat(), value] for day, value in pairs],
     }
     temporary = None
@@ -302,65 +354,149 @@ def _write_eia_cache(series_id, pairs, checked_at):
         raise
 
 
-def _fetch_eia_cached(series_id, fetch_uncached):
-    """Plafonne les appels EIA et conserve la date du dernier contrôle réseau."""
+def _fetch_eia_cached(series_id, fetch, previous, delay_days):
+    """Un historique entier. Une fenêtre courte peut le contredire, pas le compléter."""
     cached = _read_eia_cache(series_id)
     now = datetime.now(timezone.utc)
-    if cached:
-        checked_at, pairs = cached
-        cache_age = (now - checked_at).total_seconds()
-        if EIA_MIN_REFRESH_SECONDS > 0 and 0 <= cache_age < EIA_MIN_REFRESH_SECONDS:
-            EIA_FETCH_META[series_id] = {
-                "checked_at": checked_at.isoformat().replace("+00:00", "Z"),
-                "refresh_mode": "cache",
-            }
-            return pairs
+    end = now.date()
+    previous = previous or {}
+    published = _eia_day(previous.get("date"))
+    if published and published > end:
+        published = None
+    old_tip = cached[1][-1][0] if cached else None
+    latest = max(published or date.min, old_tip or date.min)
 
-    pairs = fetch_uncached()
-    if not pairs:
-        raise RuntimeError("réponse EIA vide pour %s" % series_id)
-    checked_at = datetime.now(timezone.utc)
-    EIA_FETCH_META[series_id] = {
-        "checked_at": checked_at.isoformat().replace("+00:00", "Z"),
-        "refresh_mode": "network",
-    }
+    def within_ttl(stamp):
+        return stamp and 0 <= (now - stamp).total_seconds() < EIA_MIN_REFRESH_SECONDS
+
+    def use(pairs, checked_at, mode, check, fallback=False):
+        EIA_FETCH_META[series_id] = {
+            "checked_at": _iso(checked_at), "refresh_mode": mode,
+            "fallback_used": fallback, **check,
+        }
+        return pairs
+
+    def reject(check):
+        # Ni écrasement du cache, ni remise à zéro de l'âge du point conservé.
+        if cached and old_tip == latest:
+            return use(cached[1], cached[0], "cache", check, fallback=True)
+        EIA_FETCH_META[series_id] = check
+        raise RuntimeError("historique EIA non validé")
+
+    if cached and cached[2] and within_ttl(cached[0]):
+        if old_tip < latest:
+            return reject(_check_fields("regressed", cached[0], old_tip))
+        return use(cached[1], cached[0], "cache", cached[2])
+
+    # En cas d'échec, le délai repart de la tentative, jamais du succès.
+    # Sans repli encore exploitable, réessayer dès le prochain cycle du timer.
+    last_check = _utc_stamp(previous.get("source_check_at"))
+    status = previous.get("source_check_status")
+    limit = STALE_MAX_AGE_DAYS if series_id in EIA_OIL_SERIES.values() else delay_days
+    usable = published == latest and (end - latest).days <= limit
+    if (usable and previous.get("fallback_used") is True
+            and status in ("regressed", "divergent", "unavailable") and within_ttl(last_check)):
+        return reject(_check_fields(status, last_check,
+                                    _eia_day(previous.get("source_history_date")),
+                                    _eia_day(previous.get("source_recent_date"))))
+
     try:
-        _write_eia_cache(series_id, pairs, checked_at)
-    except OSError as error:
-        sys.stderr.write("[warn] cache EIA %s non écrit: %s\n"
-                         % (series_id, _safe_err(error)))
-    return pairs
+        pairs = fetch(series_id, EIA_HISTORY, end)
+        if not ZSCORE_WINDOW + MOMENTUM_LAG <= len(pairs) <= EIA_HISTORY:
+            raise ValueError("historique EIA incomplet")
+    except Exception:
+        if cached:
+            return reject(_check_fields("unavailable", datetime.now(timezone.utc)))
+        raise
+
+    tip = pairs[-1][0]
+    recent = None
+    status = "not-required"
+    if (end - tip).days > delay_days or tip < latest:
+        try:
+            tail = fetch(series_id, EIA_TAIL, end, probe=True)
+        except Exception:
+            # L'absence de contre-vérification ne contredit pas une réponse
+            # principale complète dont la dernière observation progresse.
+            status = "unavailable"
+        else:
+            recent = tail[-1][0]
+            status = "confirmed" if tail == pairs[-len(tail):] else "divergent"
+    if tip < latest and status != "divergent":
+        status = "regressed"
+    checked_at = datetime.now(timezone.utc)
+    check = _check_fields(status, checked_at, tip, recent)
+    if status in ("regressed", "divergent"):
+        return reject(check)
+    try:
+        _write_eia_cache(series_id, pairs, checked_at, status)
+    except OSError:
+        sys.stderr.write("[warn] cache EIA non écrit\n")
+    return use(pairs, checked_at, "network", check)
 
 
-def _fetch_eia_series_uncached(series_id, length=900):
-    """Appel EIA /seriesid/ sans cache, réservé au wrapper plafonné."""
+def _eia_pairs(response, series_id, end, probe):
+    oil = series_id in EIA_OIL_SERIES.values()
+    frequency = "weekly" if series_id == EIA_SERIES["crude_stocks_us"] else "daily"
+    # /seriesid/ peut omettre la fréquence, le code et l'unité. En revanche,
+    # la route petroleum doit toujours renseigner ces trois champs.
+    observed_frequency = response.get("frequency")
+    if oil and observed_frequency != "daily":
+        raise RuntimeError("fréquence EIA pétrole inattendue")
+    if not oil and observed_frequency is not None and str(observed_frequency).lower() not in (
+            frequency, frequency[0]):
+        raise RuntimeError("fréquence EIA inattendue")
+    rows = response.get("data")
+    if not isinstance(rows, list) or not rows or len(rows) > (EIA_TAIL if probe else EIA_HISTORY):
+        raise ValueError("taille de réponse EIA invalide")
+    out = []
+    if not oil:
+        code = series_id.split(".")[1]
+        units = ({"MBBL", "KB", "THOUSAND BARRELS"} if frequency == "weekly" else
+                 {"$/MMBTU", "DOLLARS PER MILLION BTU", "DOLLARS PER MILLION BRITISH THERMAL UNITS"})
+    for row in rows:
+        if oil:
+            if row.get("series") != series_id or row.get("units") != "$/BBL":
+                continue
+        else:
+            if row.get("series") not in (None, series_id, code):
+                raise ValueError("identifiant de série EIA inattendu")
+            unit = row.get("units")
+            if unit is not None and str(unit).strip().upper() not in units:
+                raise ValueError("unité EIA inattendue")
+        day = _eia_day(row.get("period"))
+        value = None if isinstance(row.get("value"), bool) else fnum(row.get("value"))
+        if day and value is not None and math.isfinite(value):
+            out.append((day, value))
+    if not out:
+        raise RuntimeError("aucune observation EIA exploitable")
+    return _sorted_eia_pairs(out, end)
+
+
+def _fetch_eia_series_uncached(series_id, length, end, probe=False):
     if not EIA_KEY:
         raise RuntimeError("EIA_KEY absente")
     qs = urllib.parse.urlencode({
         "api_key": EIA_KEY,
         "length": str(length),
+        "end": end.isoformat(),
         "sort[0][column]": "period",
         "sort[0][direction]": "desc",
     })
     url = "https://api.eia.gov/v2/seriesid/%s?%s" % (urllib.parse.quote(series_id), qs)
-    data = _eia_json(url)
-    rows = data.get("response", {}).get("data", [])
-    out = []
-    for row in rows:
-        d = iso_to_date(row.get("period"))
-        v = fnum(row.get("value"))
-        if d and v is not None and math.isfinite(v):
-            out.append((d, v))
-    out.sort(key=lambda t: t[0])
-    return out
+    data = http_json(url, timeout=min(5, HTTP_TIMEOUT)) if probe else _eia_json(url)
+    return _eia_pairs(data.get("response") or {}, series_id, end, probe)
 
 
-def fetch_eia_series(series_id, length=900):
-    """EIA v2 /seriesid/, avec au plus un contrôle réseau par fenêtre de cache."""
-    return _fetch_eia_cached(
-        series_id,
-        lambda: _fetch_eia_series_uncached(series_id, length=length),
-    )
+def fetch_eia_series(series_id, length=EIA_HISTORY, previous=None):
+    if series_id not in EIA_SERIES.values():
+        raise ValueError("série EIA non autorisée")
+    if type(length) is not int or not 1 <= length <= EIA_HISTORY:
+        raise ValueError("longueur EIA invalide")
+    if length != EIA_HISTORY:
+        return _fetch_eia_series_uncached(series_id, length, datetime.now(timezone.utc).date())
+    name = next(key for key, code in EIA_SERIES.items() if code == series_id)
+    return _fetch_eia_cached(series_id, _fetch_eia_series_uncached, previous, FALLBACK_MAX_AGE_DAYS[name])
 
 
 # Seuil d'ancienneté (jours) au-delà duquel une carte pétrole est marquée stale.
@@ -396,61 +532,43 @@ EIA_OIL_SERIES = {
 }
 
 
-def _fetch_eia_oil_spot_uncached(series, length=900):
-    """Prix spot quotidien EIA v2 natif, ancien vers récent.
-
-    La route, la fréquence, la série et l'unité sont validées avant qu'un
-    point puisse entrer dans le score.
-    """
+def _fetch_eia_oil_spot_uncached(series, length, end, probe=False):
+    """Prix spot quotidien EIA v2 natif, ancien vers récent."""
     if not EIA_KEY:
         raise RuntimeError("EIA_KEY absente")
-    if series not in EIA_OIL_SERIES.values():
-        raise ValueError("série pétrole EIA non autorisée: %s" % series)
     qs = urllib.parse.urlencode([
         ("api_key", EIA_KEY),
         ("frequency", "daily"),
         ("data[0]", "value"),
         ("facets[series][]", series),
+        ("end", end.isoformat()),
         ("sort[0][column]", "period"),
         ("sort[0][direction]", "desc"),
         ("length", str(length)),
     ])
-    data = _eia_json("https://api.eia.gov/v2/petroleum/pri/spt/data/?" + qs)
-    response = data.get("response") or {}
-    if response.get("frequency") != "daily":
-        raise RuntimeError("fréquence EIA pétrole inattendue")
-    out = []
-    for row in response.get("data") or []:
-        if row.get("series") != series or row.get("units") != "$/BBL":
-            continue
-        day = iso_to_date(row.get("period"))
-        value = fnum(row.get("value"))
-        if day and value is not None and math.isfinite(value):
-            out.append((day, value))
-    if not out:
-        raise RuntimeError("aucun prix spot EIA exploitable pour %s" % series)
-    out.sort(key=lambda item: item[0])
-    # Une valeur extrême publiée par l'EIA reste une observation officielle.
-    # La retirer biaiserait précisément les épisodes de stress recherchés.
-    return out
+    url = "https://api.eia.gov/v2/petroleum/pri/spt/data/?" + qs
+    data = http_json(url, timeout=min(5, HTTP_TIMEOUT)) if probe else _eia_json(url)
+    return _eia_pairs(data.get("response") or {}, series, end, probe)
 
 
-def fetch_eia_oil_spot(series, length=900):
-    """Prix spot quotidien EIA, avec contrôle réseau plafonné et cache atomique."""
-    return _fetch_eia_cached(
-        series,
-        lambda: _fetch_eia_oil_spot_uncached(series, length=length),
-    )
+def fetch_eia_oil_spot(series, length=EIA_HISTORY, previous=None):
+    if series not in EIA_OIL_SERIES.values():
+        raise ValueError("série pétrole EIA non autorisée")
+    if type(length) is not int or not 1 <= length <= EIA_HISTORY:
+        raise ValueError("longueur EIA invalide")
+    if length != EIA_HISTORY:
+        return _fetch_eia_oil_spot_uncached(series, length, datetime.now(timezone.utc).date())
+    return _fetch_eia_cached(series, _fetch_eia_oil_spot_uncached, previous, EIA_OIL_DELAY_DAYS)
 
 
-def fetch_brent():
+def fetch_brent(previous=None):
     """Brent Europe spot EIA quotidien (RBRTE)."""
-    return fetch_eia_oil_spot(EIA_OIL_SERIES["brent"])
+    return fetch_eia_oil_spot(EIA_OIL_SERIES["brent"], previous=previous)
 
 
-def fetch_wti():
+def fetch_wti(previous=None):
     """WTI Cushing spot EIA quotidien (RWTC)."""
-    return fetch_eia_oil_spot(EIA_OIL_SERIES["wti"])
+    return fetch_eia_oil_spot(EIA_OIL_SERIES["wti"], previous=previous)
 
 
 def fetch_gie_eu_storage():
@@ -574,6 +692,8 @@ def fetch_odre_france():
             continue
         fossil = (gaz + charbon + fioul) / gen * 100.0
         d = rec.get("date_heure")
+        if not _utc_stamp(d):
+            raise ValueError("horodatage ODRE invalide")
         hist.append(fossil)
         if latest is None:
             latest = {
@@ -671,78 +791,103 @@ def cached_fallback(previous, source_error, max_age_days=None):
     ``stale`` qu'une fois cette fenêtre dépassée.
     """
     cached = dict(previous)
+    stamp = cached.get("date")
+    if not (_eia_day(stamp) or _utc_stamp(stamp)):
+        cached["date"] = None
     cached_age = age_days(cached.get("date"))
     still_current = (
         max_age_days is not None
         and cached_age is not None
-        and cached_age <= max_age_days
+        and 0 <= cached_age <= max_age_days
     )
     cached["stale"] = not still_current
     cached["age_days"] = cached_age
     cached["quality_status"] = "cached-current" if still_current else "stale"
+    cached["fallback_used"] = True
     cached["source_warning"] = source_error
     return cached
 
 
-def annotate_oil_provenance(series, notes):
-    """Expose la source et le retard du dernier point Brent/WTI.
+def _eia_warning(name, status):
+    reason = {
+        "divergent": "les fenêtres EIA divergent",
+        "regressed": "l’historique EIA a reculé",
+    }.get(status, "historique EIA indisponible")
+    return "%s: %s" % (name, reason)
 
-    Le seuil ``stale`` reste réservé à une vraie rupture EIA. Un retard de
-    publication normal est visible comme ``official-delayed``. Un point du
-    snapshot précédent conservé après erreur reste explicitement
-    ``cached-current`` et ne se fait pas passer pour une collecte réussie.
-    """
-    for oil in ("brent", "wti"):
-        s = series.get(oil)
+
+def annotate_eia_provenance(series, notes):
+    """L'âge du point, la dernière collecte et le contrôle de cohérence sont distincts."""
+    for name, code in {**EIA_OIL_SERIES, **EIA_SERIES}.items():
+        s = series.get(name)
         if not s:
             continue
-        source_series = EIA_OIL_SERIES[oil]
-        meta = EIA_FETCH_META.get(source_series) or {}
+        meta = EIA_FETCH_META.get(code) or {}
         s["tip_source"] = "eia"
-        s["source_series"] = source_series
-        if meta:
-            s["source_checked_at"] = meta.get("checked_at")
-            s["source_refresh_mode"] = meta.get("refresh_mode")
-        s["age_days"] = age_days(s.get("date"))
-
-        # Le fallback a déjà reçu sa qualification et son erreur source dans
-        # attempt(); on conserve cette vérité au lieu de la masquer.
-        if s.get("quality_status") == "cached-current":
+        s["source_series"] = code
+        if meta.get("checked_at"):
+            s["source_checked_at"] = meta["checked_at"]
+            s["source_refresh_mode"] = meta["refresh_mode"]
+        for field in ("source_check_status", "source_check_at", "source_history_date", "source_recent_date"):
+            if field in meta:
+                s[field] = meta[field]
+        if s.get("quality_status") == "unavailable":
             continue
 
-        if s.get("stale") or (
-                s["age_days"] is not None
-                and s["age_days"] > STALE_MAX_AGE_DAYS):
-            s["stale"] = True
-            s["quality_status"] = "stale"
-            warning = "%s: donnee figee, dernier point %s (%s j, > %s j)" % (
-                oil, s.get("date"), s.get("age_days"), STALE_MAX_AGE_DAYS)
+        age = s["age_days"] = age_days(s.get("date"))
+        limit = FALLBACK_MAX_AGE_DAYS[name]
+        s["fallback_used"] = bool(meta.get("fallback_used") or s.get("fallback_used")
+                                  or s.get("quality_status") == "cached-current")
+        s["stale"] = age is None or not 0 <= age <= limit
+        if s["fallback_used"]:
+            s["quality_status"] = "stale" if s["stale"] else "cached-current"
             if not s.get("source_warning"):
-                s["source_warning"] = warning
-            notes.append(warning)
-        elif s["age_days"] is not None and s["age_days"] > EIA_OIL_DELAY_DAYS:
+                s["source_warning"] = _eia_warning(name, s.get("source_check_status"))
+        elif s["stale"]:
+            s["quality_status"] = "stale"
+            s["source_warning"] = "%s: observation EIA hors délai (%s j, seuil %s j)" % (
+                name, age, limit)
+        elif name in EIA_OIL_SERIES and age > EIA_OIL_DELAY_DAYS:
             s["quality_status"] = "official-delayed"
-            warning = (
+            s["source_warning"] = (
                 "%s: source EIA quotidienne officielle différée, dernier point %s (%s j)"
-                % (oil, s.get("date"), s.get("age_days"))
+                % (name, s.get("date"), age)
             )
-            s["source_warning"] = warning
-            notes.append(warning)
         else:
             s["quality_status"] = "nominal"
             s["source_warning"] = None
+        if s.get("source_warning") and s["source_warning"] not in notes:
+            notes.append(s["source_warning"])
 
 
 def collect():
+    """Limiter les nouvelles requêtes. Le timeout urllib reste propre à chaque opération."""
+    global _HTTP_DEADLINE
+    _HTTP_DEADLINE = monotonic() + HTTP_BUDGET_SECONDS
+    try:
+        return _collect()
+    finally:
+        _HTTP_DEADLINE = None
+
+
+def _collect():
     prev = load_previous()
     prev_series = prev.get("series", {})
     series = {}
     notes = []
+    EIA_FETCH_META.clear()
 
     def attempt(name, fn, eia_series=None, **build_kwargs):
         """Tente une collecte; sinon qualifie puis réutilise le point précédent."""
+        previous = prev_series.get(name)
+        if not isinstance(previous, dict):
+            previous = None
+        if eia_series and previous and (
+                previous.get("source_data_policy") != EIA_DATA_POLICY
+                or previous.get("source_series", eia_series) != eia_series):
+            previous = None
         try:
-            pairs = fn()
+            pairs = fn(previous) if eia_series else fn()
             if not pairs:
                 raise RuntimeError("réponse vide")
             series[name] = build_series(pairs, **build_kwargs)
@@ -750,27 +895,35 @@ def collect():
                 series[name]["source_series"] = eia_series
                 series[name]["source_data_policy"] = EIA_DATA_POLICY
             return pairs
-        except Exception as e:  # noqa: BLE001 — on isole chaque source
-            msg = "%s indisponible: %s" % (name, _safe_err(e))
-            previous = prev_series.get(name)
-            if previous and eia_series and previous.get("source_data_policy") != EIA_DATA_POLICY:
-                msg += "; ancien snapshot EIA filtré non réutilisable, nouvelle collecte requise"
-            elif previous:
-                fallback = cached_fallback(
-                    previous,
-                    msg,
-                    FALLBACK_MAX_AGE_DAYS.get(name),
-                )
+        except Exception:  # noqa: BLE001 — on isole chaque source
+            if eia_series:
+                meta = EIA_FETCH_META.setdefault(
+                    eia_series, _check_fields("unavailable", datetime.now(timezone.utc)))
+                msg = _eia_warning(name, meta["source_check_status"])
+                if not previous and prev_series.get(name):
+                    msg += "; ancien snapshot EIA filtré non réutilisable, nouvelle collecte requise"
+                elif not previous or not _eia_day(previous.get("date")):
+                    series[name] = {
+                        "label": build_kwargs["label"], "unit": build_kwargs["unit"],
+                        "date": None, "value": None, "age_days": None, "score": None, "spark": [],
+                        "stale": True, "quality_status": "unavailable", "fallback_used": False,
+                        "source_data_policy": EIA_DATA_POLICY, "source_warning": msg,
+                    }
+                    previous = None
+            else:
+                msg = "%s indisponible: collecte non validée" % name
+            if previous:
+                fallback = cached_fallback(previous, msg, FALLBACK_MAX_AGE_DAYS.get(name))
                 series[name] = fallback
+                if eia_series:
+                    fallback["source_refresh_mode"] = "cache"
+                    checked = _utc_stamp(previous.get("source_checked_at"))
+                    fallback["source_checked_at"] = _iso(checked) if checked else None
                 if not fallback["stale"]:
                     msg += (
                         "; dernier point %s réutilisé comme encore courant "
                         "(%s j, seuil %s j)"
-                        % (
-                            fallback.get("date"),
-                            fallback.get("age_days"),
-                            FALLBACK_MAX_AGE_DAYS[name],
-                        )
+                        % (fallback.get("date"), fallback.get("age_days"), FALLBACK_MAX_AGE_DAYS[name])
                     )
                     fallback["source_warning"] = msg
             notes.append(msg)
@@ -784,24 +937,25 @@ def collect():
     wti = attempt("wti", fetch_wti,
                   eia_series=EIA_OIL_SERIES["wti"],
                   unit="$/bbl", direction=1.0, label="WTI · spot EIA")
-    attempt("crude_stocks_us", lambda: fetch_eia_series("PET.WCESTUS1.W"),
-            eia_series="PET.WCESTUS1.W",
+    attempt("crude_stocks_us", lambda prev: fetch_eia_series(EIA_SERIES["crude_stocks_us"], previous=prev),
+            eia_series=EIA_SERIES["crude_stocks_us"],
             unit="kb", direction=-1.0, label="Stocks brut US (hors SPR)")
-    # Transparence + fraîcheur des cartes pétrole. La source EIA, la série, le
-    # dernier contrôle réseau/cache et l'ancienneté du point sont publiés. Le
-    # badge stale ne se déclenche que si la donnée cesse réellement d'avancer.
-    annotate_oil_provenance(series, notes)
+    attempt("henry_hub", lambda prev: fetch_eia_series(EIA_SERIES["henry_hub"], previous=prev),
+            eia_series=EIA_SERIES["henry_hub"],
+            unit="$/MMBtu", direction=1.0, label="Henry Hub · spot EIA")
+    annotate_eia_provenance(series, notes)
 
     if brent and wti:
-        series["brent_wti_spread"] = derived_spread(
-            brent, wti, unit="$/bbl", label="Spread Brent-WTI")
-        if series["brent_wti_spread"]["source_warning"]:
-            notes.append(series["brent_wti_spread"]["source_warning"])
+        spread = derived_spread(brent, wti, unit="$/bbl", label="Spread Brent-WTI")
+        spread["fallback_used"] = any(series[key]["fallback_used"] for key in EIA_OIL_SERIES)
+        if spread["fallback_used"] and not spread["stale"]:
+            spread["quality_status"] = "cached-current"
+            spread["source_warning"] = "brent_wti_spread: reprise d’un historique pétrole vérifié"
+        series["brent_wti_spread"] = spread
+        if spread["source_warning"]:
+            notes.append(spread["source_warning"])
 
     # --- Gaz ---
-    attempt("henry_hub", lambda: fetch_eia_series("NG.RNGWHHD.D"),
-            eia_series="NG.RNGWHHD.D",
-            unit="$/MMBtu", direction=1.0, label="Henry Hub · spot EIA")
     attempt("gas_storage_eu", fetch_gie_eu_storage,
             unit="% plein", direction=-1.0, label="Stockage gaz Europe")
 
@@ -832,8 +986,8 @@ def collect():
                 "value": fr.get("co2"), "date": fr.get("date"),
                 "score": None, "regime": "info", "spark": [], "stale": False,
             }
-    except Exception as e:  # noqa: BLE001
-        msg = "odre_france indisponible: %s" % _safe_err(e)
+    except Exception:  # noqa: BLE001
+        msg = "odre_france indisponible: collecte non validée"
         notes.append(msg)
         sys.stderr.write("[warn] " + msg + "\n")
         for k in ("fossil_share_fr", "co2_fr"):
@@ -867,47 +1021,28 @@ def collect():
 
 def composite(series):
     """Calcule les 5 sous-indices et l'indice composite global."""
-    def avg(scores):
-        s = [x for x in scores if x is not None]
-        return round(statistics.fmean(s), 1) if s else None
-
-    def sc(name):
-        """Score d'une série, SAUF si elle est stale : une donnée morte
-        (ex. ENTSO-E figé sur l'exemple) ne doit pas alimenter le composite."""
-        s = series.get(name, {})
-        if not s or s.get("stale"):
-            return None
-        return s.get("score")
-
-    sub = {}
-    sub["petrole"] = avg([
-        sc("brent"), sc("wti"), sc("brent_wti_spread"), sc("crude_stocks_us"),
-    ])
-    sub["gaz"] = avg([
-        sc("henry_hub"), sc("gas_storage_eu"),
-    ])
-    sub["electricite"] = avg([
-        sc("elec_fr"), sc("elec_de"), sc("fossil_share_fr"),
-    ])
-    sub["positionnement"] = avg([
-        sc("cftc_wti_net"), sc("cftc_natgas_net"),
-    ])
-    # contexte (FX) est ajouté côté front (live) ; placeholder neutre ici
-    sub["contexte"] = None
-
-    # composite : moyenne pondérée des sous-indices disponibles, renormalisée
-    num = 0.0
-    den = 0.0
-    for k, w in WEIGHTS.items():
-        v = sub.get(k)
-        if v is not None:
-            num += w * v
-            den += w
-    score = round(num / den, 1) if den > 0 else None
-
+    # Part fossile et intensité CO2 sont des cartes d'information, sans score.
+    families = {
+        "petrole": ["brent", "wti", "brent_wti_spread", "crude_stocks_us"],
+        "gaz": ["henry_hub", "gas_storage_eu"],
+        "electricite": ["elec_fr", "elec_de"],
+        "positionnement": ["cftc_wti_net", "cftc_natgas_net"],
+    }
     sub_out = {}
-    for k, v in sub.items():
-        sub_out[k] = {"score": v, "regime": regime(v), "weight": WEIGHTS[k]}
+    num = den = 0.0
+    for name, weight in WEIGHTS.items():
+        expected = families.get(name, [])
+        included = [key for key in expected if key in series and not series[key].get("stale")
+                    and series[key].get("score") is not None]
+        value = round(statistics.fmean(series[key]["score"] for key in included), 1) if included else None
+        row = {"score": value, "regime": regime(value), "weight": weight}
+        if expected:
+            row.update(expected=expected, included=included)
+        sub_out[name] = row
+        if value is not None:
+            num += weight * value
+            den += weight
+    score = round(num / den, 1) if den > 0 else None
     return {"score": score, "regime": regime(score)}, sub_out
 
 
