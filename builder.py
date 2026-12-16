@@ -55,8 +55,8 @@ GIE_KEY = os.environ.get("GIE_KEY", "").strip()
 ENTSOE_TOKEN = os.environ.get("ENTSOE_TOKEN", "").strip()
 
 # Le timer général reste à 30 min pour les sources intrajournalières, mais
-# L'EIA est reconsultée quand le cache a expiré, avec une relance courte
-# uniquement en cas de timeout. Les réponses validées sont mises en cache.
+# l'EIA est reconsultée quand le cache expire. La première panne de transport
+# peut être retentée au cycle suivant, jamais dans la même exécution.
 EIA_MIN_REFRESH_SECONDS = int(os.environ.get("ENERGIE_EIA_MIN_REFRESH_SECONDS", "14400"))
 EIA_CACHE_DIR = os.environ.get(
     "ENERGIE_EIA_CACHE_DIR", os.path.join(HERE, ".cache", "eia"))
@@ -103,6 +103,10 @@ class _HTTPSRedirectOnly(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_HTTPSRedirectOnly())
 
 
+class _BudgetExpired(TimeoutError):
+    """Le cycle de collecte n'autorise plus de nouvelle connexion."""
+
+
 def http_get(url, headers=None, timeout=HTTP_TIMEOUT):
     if not url.lower().startswith("https://"):
         raise urllib.error.URLError("URL non-HTTPS refusée: %s" % url)
@@ -110,7 +114,7 @@ def http_get(url, headers=None, timeout=HTTP_TIMEOUT):
     if _HTTP_DEADLINE is not None:
         remaining = _HTTP_DEADLINE - monotonic()
         if remaining <= 0:
-            raise TimeoutError("délai de collecte écoulé")
+            raise _BudgetExpired("délai de collecte écoulé")
         timeout = min(timeout, remaining)
     with _OPENER.open(req, timeout=timeout) as r:
         data = r.read(MAX_BYTES + 1)
@@ -123,15 +127,40 @@ def http_json(url, headers=None, timeout=HTTP_TIMEOUT):
     return json.loads(http_get(url, headers=headers, timeout=timeout).decode("utf-8"))
 
 
-def _eia_json(url):
-    try:
-        return http_json(url, timeout=min(10, HTTP_TIMEOUT))
-    except urllib.error.URLError as error:
-        if not isinstance(error.reason, TimeoutError):
-            raise
-    except TimeoutError:
-        pass
-    return http_json(url, timeout=min(5, HTTP_TIMEOUT))
+def _eia_json(url, probe=False):
+    return http_json(url, timeout=min(5 if probe else 25, HTTP_TIMEOUT))
+
+
+class _EiaContractError(RuntimeError):
+    """Contradiction dans les métadonnées fournies par la source."""
+
+
+def _eia_diagnostic(series_id, error, probe=False):
+    """Retourne la nature de l'erreur sans jamais journaliser de texte externe."""
+    if isinstance(error, urllib.error.HTTPError):
+        error.close()
+        if error.code == 429:
+            cause = "http-429"
+        elif 500 <= error.code < 600:
+            cause = "http-5xx"
+        else:
+            cause = "http-other"
+    elif isinstance(error, _EiaContractError):
+        codes = ("invalid-unit", "invalid-series", "invalid-frequency")
+        cause = next((code for code in codes if error.args == (code,)), "invalid-history")
+    elif isinstance(error, _BudgetExpired):
+        cause = "budget"
+    elif isinstance(error, OSError):
+        reason = error.reason if isinstance(error, urllib.error.URLError) else error
+        cause = "timeout" if isinstance(reason, TimeoutError) else "network"
+    elif isinstance(error, (ValueError, TypeError, AttributeError)):
+        cause = "invalid-history"
+    else:
+        cause = "unavailable"
+    if series_id not in EIA_OIL_SERIES.values() and series_id not in EIA_SERIES.values():
+        series_id = "unknown"
+    sys.stderr.write("[warn] EIA %s %s %s\n" % (series_id, "probe" if probe else "history", cause))
+    return cause
 
 
 def fnum(x):
@@ -269,10 +298,12 @@ def _sorted_eia_pairs(pairs, end):
     return sorted(points.items())
 
 
-def _check_fields(status, checked_at, history=None, recent=None):
+def _check_fields(status, checked_at, history=None, recent=None, failures=0, retry=False):
     return {
         "source_check_status": status,
         "source_check_at": _iso(checked_at),
+        "source_check_failures": failures,
+        "source_retry_pending": retry,
         "source_history_date": history.isoformat() if history else None,
         "source_recent_date": recent.isoformat() if recent else None,
     }
@@ -388,25 +419,37 @@ def _fetch_eia_cached(series_id, fetch, previous, delay_days):
             return reject(_check_fields("regressed", cached[0], old_tip))
         return use(cached[1], cached[0], "cache", cached[2])
 
-    # En cas d'échec, le délai repart de la tentative, jamais du succès.
-    # Sans repli encore exploitable, réessayer dès le prochain cycle du timer.
+    # Le délai d'incident repart du dernier essai et non du succès. Une panne
+    # antérieure sans compteur a déjà consommé le premier essai.
     last_check = _utc_stamp(previous.get("source_check_at"))
     status = previous.get("source_check_status")
-    limit = STALE_MAX_AGE_DAYS if series_id in EIA_OIL_SERIES.values() else delay_days
-    usable = published == latest and (end - latest).days <= limit
-    if (usable and previous.get("fallback_used") is True
-            and status in ("regressed", "divergent", "unavailable") and within_ttl(last_check)):
+    failed = previous.get("fallback_used") is True or previous.get("quality_status") == "unavailable"
+    failures = previous.get("source_check_failures") if failed else 0
+    legacy = failed and failures is None and status == "unavailable"
+    if type(failures) is not int or failures < 0:
+        failures = 1 if failed else 0
+    pending = status == "unavailable" and (legacy or previous.get("source_retry_pending") is True)
+    if (failed and not pending and status in ("regressed", "divergent", "unavailable")
+            and within_ttl(last_check)):
         return reject(_check_fields(status, last_check,
                                     _eia_day(previous.get("source_history_date")),
-                                    _eia_day(previous.get("source_recent_date"))))
+                                    _eia_day(previous.get("source_recent_date")), failures))
 
     try:
         pairs = fetch(series_id, EIA_HISTORY, end)
         if not ZSCORE_WINDOW + MOMENTUM_LAG <= len(pairs) <= EIA_HISTORY:
             raise ValueError("historique EIA incomplet")
-    except Exception:
+    except Exception as error:
+        cause = _eia_diagnostic(series_id, error)
+        limit = STALE_MAX_AGE_DAYS if series_id in EIA_OIL_SERIES.values() else delay_days
+        usable = (end - latest).days <= limit
+        retry = cause == "budget" or (
+            cause in ("timeout", "network", "http-5xx") and (not usable or failures == 0))
+        check = _check_fields("unavailable", datetime.now(timezone.utc),
+                              failures=failures + 1, retry=retry)
         if cached:
-            return reject(_check_fields("unavailable", datetime.now(timezone.utc)))
+            return reject(check)
+        EIA_FETCH_META[series_id] = check
         raise
 
     tip = pairs[-1][0]
@@ -415,7 +458,8 @@ def _fetch_eia_cached(series_id, fetch, previous, delay_days):
     if (end - tip).days > delay_days or tip < latest:
         try:
             tail = fetch(series_id, EIA_TAIL, end, probe=True)
-        except Exception:
+        except Exception as error:
+            _eia_diagnostic(series_id, error, probe=True)
             # L'absence de contre-vérification ne contredit pas une réponse
             # principale complète dont la dernière observation progresse.
             status = "unavailable"
@@ -427,6 +471,7 @@ def _fetch_eia_cached(series_id, fetch, previous, delay_days):
     checked_at = datetime.now(timezone.utc)
     check = _check_fields(status, checked_at, tip, recent)
     if status in ("regressed", "divergent"):
+        check["source_check_failures"] = failures + 1
         return reject(check)
     try:
         _write_eia_cache(series_id, pairs, checked_at, status)
@@ -442,10 +487,10 @@ def _eia_pairs(response, series_id, end, probe):
     # la route petroleum doit toujours renseigner ces trois champs.
     observed_frequency = response.get("frequency")
     if oil and observed_frequency != "daily":
-        raise RuntimeError("fréquence EIA pétrole inattendue")
+        raise _EiaContractError("invalid-frequency")
     if not oil and observed_frequency is not None and str(observed_frequency).lower() not in (
             frequency, frequency[0]):
-        raise RuntimeError("fréquence EIA inattendue")
+        raise _EiaContractError("invalid-frequency")
     rows = response.get("data")
     if not isinstance(rows, list) or not rows or len(rows) > (EIA_TAIL if probe else EIA_HISTORY):
         raise ValueError("taille de réponse EIA invalide")
@@ -460,16 +505,16 @@ def _eia_pairs(response, series_id, end, probe):
                 continue
         else:
             if row.get("series") not in (None, series_id, code):
-                raise ValueError("identifiant de série EIA inattendu")
+                raise _EiaContractError("invalid-series")
             unit = row.get("units")
             if unit is not None and str(unit).strip().upper() not in units:
-                raise ValueError("unité EIA inattendue")
+                raise _EiaContractError("invalid-unit")
         day = _eia_day(row.get("period"))
         value = None if isinstance(row.get("value"), bool) else fnum(row.get("value"))
         if day and value is not None and math.isfinite(value):
             out.append((day, value))
     if not out:
-        raise RuntimeError("aucune observation EIA exploitable")
+        raise ValueError("aucune observation EIA exploitable")
     return _sorted_eia_pairs(out, end)
 
 
@@ -484,7 +529,7 @@ def _fetch_eia_series_uncached(series_id, length, end, probe=False):
         "sort[0][direction]": "desc",
     })
     url = "https://api.eia.gov/v2/seriesid/%s?%s" % (urllib.parse.quote(series_id), qs)
-    data = http_json(url, timeout=min(5, HTTP_TIMEOUT)) if probe else _eia_json(url)
+    data = _eia_json(url, probe)
     return _eia_pairs(data.get("response") or {}, series_id, end, probe)
 
 
@@ -547,7 +592,7 @@ def _fetch_eia_oil_spot_uncached(series, length, end, probe=False):
         ("length", str(length)),
     ])
     url = "https://api.eia.gov/v2/petroleum/pri/spt/data/?" + qs
-    data = http_json(url, timeout=min(5, HTTP_TIMEOUT)) if probe else _eia_json(url)
+    data = _eia_json(url, probe)
     return _eia_pairs(data.get("response") or {}, series, end, probe)
 
 
@@ -828,7 +873,8 @@ def annotate_eia_provenance(series, notes):
         if meta.get("checked_at"):
             s["source_checked_at"] = meta["checked_at"]
             s["source_refresh_mode"] = meta["refresh_mode"]
-        for field in ("source_check_status", "source_check_at", "source_history_date", "source_recent_date"):
+        for field in ("source_check_status", "source_check_at", "source_history_date",
+                      "source_recent_date", "source_check_failures", "source_retry_pending"):
             if field in meta:
                 s[field] = meta[field]
         if s.get("quality_status") == "unavailable":

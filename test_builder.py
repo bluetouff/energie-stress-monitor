@@ -127,25 +127,30 @@ class EiaOilFetchTest(unittest.TestCase):
                 builder.fetch_eia_oil_spot("RWTC")
         self.assertEqual(get.call_count, 1)
 
-    def test_eia_timeout_retries_once_and_caches_the_official_response(self):
+    def test_eia_timeout_is_retried_on_next_collection_only(self):
         timeout = builder.urllib.error.URLError(TimeoutError("timed out"))
-        with mock.patch.object(builder, "http_json", side_effect=[timeout, self.history()]) as get:
-            points = builder.fetch_eia_oil_spot("RBRTE")
-            self.assertEqual(points, builder.fetch_eia_oil_spot("RBRTE"))
-        self.assertEqual(get.call_count, 2)
-        self.assertEqual(get.call_args.kwargs, {"timeout": min(5, builder.HTTP_TIMEOUT)})
+        first, calls = self._brent_snapshot({}, [timeout])
+        self.assertEqual(calls.call_count, 1)
+        self.assertEqual(calls.call_args.kwargs, {"timeout": min(25, builder.HTTP_TIMEOUT)})
+        self.assertTrue(first["brent"]["source_retry_pending"])
+        self.assertEqual(first["brent"]["source_check_failures"], 1)
+        self.clock.now.return_value += datetime.timedelta(minutes=30)
+        current, calls = self._brent_snapshot(first, [self.history()])
+        self.assertEqual(calls.call_count, 1)
+        self.assertEqual(current["brent"]["source_check_failures"], 0)
+        self.assertFalse(current["brent"]["source_retry_pending"])
 
     def test_persistent_eia_timeout_does_not_create_a_cache(self):
         with mock.patch.object(builder, "http_json", side_effect=TimeoutError("timed out")) as get:
             with self.assertRaises(TimeoutError):
                 builder.fetch_eia_oil_spot("RWTC")
-        self.assertEqual(get.call_count, 2)
+        self.assertEqual(get.call_count, 1)
         self.assertIsNone(builder._read_eia_cache("RWTC"))
 
     def test_rejects_non_daily_payload(self):
         with mock.patch.object(
                 builder, "http_json", return_value=self.payload(frequency="weekly")):
-            with self.assertRaisesRegex(RuntimeError, "fréquence"):
+            with self.assertRaisesRegex(RuntimeError, "invalid-frequency"):
                 builder.fetch_eia_oil_spot("RBRTE")
 
     def test_official_extremes_survive_collection_cache_and_scoring(self):
@@ -209,7 +214,8 @@ class EiaOilFetchTest(unittest.TestCase):
             calls = stack.enter_context(mock.patch.object(builder, "http_json", side_effect=replies))
             log = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
             series, notes = builder.collect()
-        output = json.dumps([series, notes]) + log.getvalue()
+        self.diagnostic = log.getvalue()
+        output = json.dumps([series, notes]) + self.diagnostic
         self.assertNotIn("private", output)
         self.assertNotIn("https:", output)
         self.assertNotIn(builder.EIA_KEY, output)
@@ -330,15 +336,26 @@ class EiaOilFetchTest(unittest.TestCase):
     def test_incident_ttl_starts_at_failure_and_never_renews_success(self):
         first, _ = self._brent_snapshot({}, [self.history()])
         self.clock.now.return_value += datetime.timedelta(hours=5)
-        failure, calls = self._brent_snapshot(first, [TimeoutError(), TimeoutError()])
-        self.assertEqual([call.kwargs["timeout"] for call in calls.call_args_list],
-                         [min(10, builder.HTTP_TIMEOUT), min(5, builder.HTTP_TIMEOUT)])
+        incident, calls = self._brent_snapshot(first, [TimeoutError("private")])
+        self.assertEqual(calls.call_count, 1)
+        self.assertEqual(calls.call_args.kwargs["timeout"], min(25, builder.HTTP_TIMEOUT))
+        self.assertIn("history timeout", self.diagnostic)
+        self.assertNotIn("timeout", json.dumps(incident))
+        self.assertEqual(incident["brent"]["source_check_failures"], 1)
+        self.assertTrue(incident["brent"]["source_retry_pending"])
+        self.clock.now.return_value += datetime.timedelta(minutes=30)
+        failure, calls = self._brent_snapshot(incident, [ConnectionResetError("private")])
+        self.assertEqual(calls.call_count, 1)
         self.assertEqual(failure["brent"]["source_check_status"], "unavailable")
-        self.assertEqual(failure["brent"]["source_check_at"], "2026-07-28T17:00:00Z")
+        self.assertEqual(failure["brent"]["source_check_failures"], 2)
+        self.assertFalse(failure["brent"]["source_retry_pending"])
+        self.assertEqual(failure["brent"]["source_check_at"], "2026-07-28T17:30:00Z")
         self.clock.now.return_value += datetime.timedelta(hours=3, minutes=59)
         cached, calls = self._brent_snapshot(failure, [])
         self.assertEqual(calls.call_count, 0)
         self.assertEqual(cached["brent"]["source_check_at"], failure["brent"]["source_check_at"])
+        self.assertEqual(cached["brent"]["source_check_failures"], 2)
+        self.assertFalse(cached["brent"]["source_retry_pending"])
         self.assertEqual(cached["brent"]["source_checked_at"], first["brent"]["source_checked_at"])
         self.assertTrue(cached["brent"]["fallback_used"])
         self.clock.now.return_value += datetime.timedelta(minutes=1)
@@ -347,18 +364,83 @@ class EiaOilFetchTest(unittest.TestCase):
         self.assertFalse(recovered["brent"]["fallback_used"])
 
     def test_retry_next_cycle_if_missing_or_fallback_expires_during_incident(self):
-        missing, _ = self._brent_snapshot({}, [RuntimeError()])
+        missing, _ = self._brent_snapshot({}, [TimeoutError()])
         self.clock.now.return_value += datetime.timedelta(minutes=30)
         current, calls = self._brent_snapshot(missing, [self.history(age=10), self.history(age=10, count=30)])
         self.assertEqual(calls.call_count, 2)
         self.clock.now.return_value += datetime.timedelta(hours=11)
-        failure, calls = self._brent_snapshot(current, [RuntimeError()])
+        failure, calls = self._brent_snapshot(current, [TimeoutError()])
         self.assertEqual(calls.call_count, 1)
         self.assertEqual(failure["brent"]["quality_status"], "cached-current")
         self.clock.now.return_value += datetime.timedelta(minutes=30)
         recovered, calls = self._brent_snapshot(failure, [self.history()])
         self.assertEqual(calls.call_count, 1)
         self.assertEqual(recovered["brent"]["quality_status"], "nominal")
+
+    def test_first_activation_retries_unclassified_failure_only_once(self):
+        current, _ = self._brent_snapshot({}, [self.history()])
+        self.clock.now.return_value += datetime.timedelta(hours=5)
+        previous, _ = self._brent_snapshot(current, [TimeoutError()])
+        for field in ("source_check_failures", "source_retry_pending"):
+            previous["brent"].pop(field)
+        failed, calls = self._brent_snapshot(previous, [TimeoutError()])
+        self.assertEqual(calls.call_count, 1)
+        self.assertEqual(failed["brent"]["source_check_failures"], 2)
+        self.assertFalse(failed["brent"]["source_retry_pending"])
+        self.clock.now.return_value += datetime.timedelta(minutes=30)
+        cached, calls = self._brent_snapshot(failed, [])
+        self.assertEqual(calls.call_count, 0)
+        self.assertEqual(cached["brent"]["date"], current["brent"]["date"])
+        self.assertEqual(cached["brent"]["source_checked_at"], current["brent"]["source_checked_at"])
+
+    def test_no_early_retry_on_rate_limit_even_without_prior_cache(self):
+        error = builder.urllib.error.HTTPError("https://example.invalid/private", 429, "private", {}, None)
+        first, calls = self._brent_snapshot({}, [error])
+        self.assertEqual(calls.call_count, 1)
+        self.assertIn("history http-429", self.diagnostic)
+        self.assertNotIn("429", json.dumps(first))
+        self.assertEqual(first["brent"]["source_check_failures"], 1)
+        self.assertFalse(first["brent"]["source_retry_pending"])
+        self.clock.now.return_value += datetime.timedelta(minutes=30)
+        second, calls = self._brent_snapshot(first, [])
+        self.assertEqual(calls.call_count, 0)
+        self.assertEqual(second["brent"]["quality_status"], "unavailable")
+        self.clock.now.return_value += datetime.timedelta(hours=3, minutes=30)
+        restored, calls = self._brent_snapshot(second, [self.history()])
+        self.assertEqual(calls.call_count, 1)
+        self.assertEqual(restored["brent"]["source_check_failures"], 0)
+
+    def test_server_error_allows_one_early_retry_but_rate_limit_cancels_it(self):
+        current, _ = self._brent_snapshot({}, [self.history()])
+        self.clock.now.return_value += datetime.timedelta(hours=4)
+        for code, retry in [(503, True), (429, False)]:
+            error = builder.urllib.error.HTTPError("https://example.invalid/private", code, "private", {}, None)
+            current, calls = self._brent_snapshot(current, [error])
+            self.assertEqual(calls.call_count, 1)
+            self.assertEqual(current["brent"]["source_retry_pending"], retry)
+            self.assertEqual(current["brent"]["quality_status"], "cached-current")
+            self.assertNotIn("http-", json.dumps(current))
+            self.clock.now.return_value += datetime.timedelta(minutes=30)
+        cached, calls = self._brent_snapshot(current, [])
+        self.assertEqual(calls.call_count, 0)
+        self.assertEqual(cached["brent"]["source_check_failures"], 2)
+
+    def test_diagnostics_follow_a_closed_list(self):
+        with contextlib.redirect_stderr(io.StringIO()) as log:
+            builder._eia_diagnostic("private", builder._EiaContractError("private"))
+            builder._eia_diagnostic("RBRTE", builder._EiaContractError("invalid-unit"))
+        self.assertEqual(log.getvalue().splitlines(), [
+            "[warn] EIA unknown history invalid-history", "[warn] EIA RBRTE history invalid-unit",
+        ])
+
+    def test_repeated_transport_failure_without_a_valid_fallback_retries_next_cycle(self):
+        previous = {}
+        for step in (1, 2, 3):
+            previous, calls = self._brent_snapshot(previous, [TimeoutError()])
+            self.assertEqual(calls.call_count, 1)
+            self.assertEqual(previous["brent"]["source_check_failures"], step)
+            self.assertTrue(previous["brent"]["source_retry_pending"])
+            self.clock.now.return_value += datetime.timedelta(minutes=30)
 
     def test_budget_reduces_timeout_then_stops_new_connections_and_keeps_fallback(self):
         first, _ = self._brent_snapshot({}, [self.history()])

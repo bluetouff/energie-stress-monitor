@@ -242,9 +242,10 @@ normale de fraîcheur, puis passe automatiquement `stale` ; `elec_fr`/`elec_de` 
 ENTSO-E sont donc absents au premier build, ce qui est normal.
 
 Le timer continue de calculer toutes les 30 minutes. Une série EIA contrôlée avec succès
-est lue depuis le cache JSON local pendant quatre heures par défaut. Lors d'un contrôle
-réseau, un dépassement de délai déclenche une seule relance avec un délai de cinq secondes
-au plus. Si elle échoue, le repli garde la date d'origine et le statut dégradé.
+reste dans le cache pendant quatre heures par défaut. Si le transport échoue,
+le moniteur conserve la date du dernier succès et signale le repli. Il réessaie
+au cycle suivant. Après un nouvel échec, il espace les essais de quatre heures
+quand un historique encore valide permet de calculer le score.
 
 ### 4. systemd
 
@@ -355,8 +356,9 @@ jambes (prix day-ahead FR + DE-LU) et entre pleinement dans le composite.
   [DHHNGSP](https://fred.stlouisfed.org/series/DHHNGSP). Ces observations ne sont
   jamais injectées dans le calcul.
 - **Limiter la charge EIA**. L’historique est réutilisé pendant quatre heures après
-  validation. La vérification courte reste conditionnelle. Seul un délai de transport
-  dépassé lors de la requête principale autorise une seconde tentative immédiate.
+  validation. Le moniteur ne redemande pas le même historique deux fois dans un
+  cycle. En cas de limitation de débit ou de divergence, il attend quatre heures
+  avant de reprendre le contrôle. La vérification courte reste conditionnelle.
 - **ENTSO-E HTTP 400 « larger than maximum allowed period 'P1Y' »** : la fenêtre demandée
   dépasse 1 an. Le builder borne à 360 jours (`fetch_entsoe_dayahead(days=360)`).
 - **« réponse trop volumineuse »** : `MAX_BYTES` (24 Mo) trop bas pour un gros XML ENTSO-E.
