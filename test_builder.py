@@ -442,10 +442,113 @@ class EiaOilFetchTest(unittest.TestCase):
             self.assertTrue(previous["brent"]["source_retry_pending"])
             self.clock.now.return_value += datetime.timedelta(minutes=30)
 
+    def _timed_collection(self, previous, slow=False):
+        elapsed = 0.0
+        requests, following = [], []
+
+        def eia(url, timeout):
+            nonlocal elapsed
+            parsed = urllib.parse.urlsplit(url)
+            query = urllib.parse.parse_qs(parsed.query)
+            code = (query["facets[series][]"][0] if "facets[series][]" in query
+                    else parsed.path.split(".")[1])
+            requests.append(code)
+            elapsed += 25.6 if slow else 1.5
+            if slow:
+                raise TimeoutError()
+            return self.history(code)
+
+        def following_source(name):
+            def fetch(*args):
+                following.append((name, builder._HTTP_DEADLINE - elapsed))
+                if name != "fetch_odre_france":
+                    return [(self.now.date() - datetime.timedelta(days=i), 10 + i % 5)
+                            for i in reversed(range(40))]
+            return fetch
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(builder, "monotonic", side_effect=lambda: elapsed))
+            stack.enter_context(mock.patch.object(builder, "load_previous", return_value={"series": previous}))
+            stack.enter_context(mock.patch.object(builder, "http_json", side_effect=eia))
+            for name in ("fetch_gie_eu_storage", "fetch_entsoe_dayahead", "fetch_cftc_net", "fetch_odre_france"):
+                stack.enter_context(mock.patch.object(builder, name, side_effect=following_source(name)))
+            stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            series, notes = builder.collect()
+        return series, requests, following
+
+    def test_two_timeouts_reserve_budget_for_scores_and_rotate_without_altering_cache(self):
+        initial, calls, _ = self._timed_collection({})
+        self.assertEqual(calls, ["RBRTE", "RWTC", "WCESTUS1", "RNGWHHD"])
+        path = builder._eia_cache_path("PET.WCESTUS1.W")
+        with open(path, "rb") as handle:
+            before = handle.read()
+        self.clock.now.return_value += datetime.timedelta(hours=4)
+        delayed, calls, following = self._timed_collection(initial, slow=True)
+        self.assertEqual(calls, ["RBRTE", "RWTC"])
+        self.assertEqual([name for name, _ in following], [
+            "fetch_gie_eu_storage", "fetch_entsoe_dayahead", "fetch_entsoe_dayahead",
+            "fetch_cftc_net", "fetch_cftc_net", "fetch_odre_france",
+        ])
+        self.assertAlmostEqual(following[0][1], 98.8)
+        self.assertEqual(builder.composite(delayed)[1]["positionnement"]["included"],
+                         ["cftc_wti_net", "cftc_natgas_net"])
+        for name in ["crude_stocks_us", "henry_hub"]:
+            self.assertTrue(delayed[name]["source_check_deferred"])
+            self.assertTrue(delayed[name]["source_retry_pending"])
+            self.assertTrue(delayed[name]["fallback_used"])
+            self.assertEqual(delayed[name]["quality_status"], "cached-current")
+            self.assertEqual(delayed[name]["source_check_status"], "unavailable")
+            for field in ("source_check_at", "source_checked_at", "source_check_failures", "date", "score"):
+                self.assertEqual(delayed[name][field], initial[name][field])
+        with open(path, "rb") as handle:
+            self.assertEqual(before, handle.read())
+
+        self.clock.now.return_value += datetime.timedelta(minutes=30)
+        rotated, calls, _ = self._timed_collection(delayed, slow=True)
+        self.assertEqual(calls, ["WCESTUS1", "RNGWHHD"])
+        self.assertTrue(rotated["brent"]["source_check_deferred"])
+        self.assertEqual(rotated["brent"]["source_check_failures"], 1)
+        self.assertEqual(rotated["brent"]["source_check_at"], delayed["brent"]["source_check_at"])
+        self.assertEqual(rotated["brent_wti_spread"]["quality_status"], "cached-current")
+        self.clock.now.return_value += datetime.timedelta(minutes=30)
+        resumed, calls, _ = self._timed_collection(rotated)
+        self.assertEqual(calls, ["RBRTE", "RWTC", "WCESTUS1", "RNGWHHD"])
+        for name in ["brent", "wti", "crude_stocks_us", "henry_hub"]:
+            self.assertNotIn("source_check_deferred", resumed[name])
+            self.assertEqual(resumed[name]["source_check_failures"], 0)
+            self.assertFalse(resumed[name]["fallback_used"])
+
+    def test_deferred_cold_start_has_no_control_date_and_runs_first_next_cycle(self):
+        delayed, calls, _ = self._timed_collection({}, slow=True)
+        self.assertEqual(calls, ["RBRTE", "RWTC"])
+        row = delayed["henry_hub"]
+        self.assertIsNone(row["source_check_at"])
+        self.assertEqual(row["source_check_failures"], 0)
+        self.assertEqual(row["quality_status"], "unavailable")
+        self.assertTrue(row["source_check_deferred"])
+        self.assertIsNone(row["score"])
+        self.clock.now.return_value += datetime.timedelta(minutes=30)
+        restored, calls, _ = self._timed_collection(delayed)
+        self.assertEqual(calls, ["WCESTUS1", "RNGWHHD", "RBRTE", "RWTC"])
+        self.assertNotIn("source_check_deferred", restored["henry_hub"])
+
+    def test_short_remaining_phase_skips_only_the_secondary_control(self):
+        with mock.patch.object(builder, "monotonic", side_effect=[100, 130, 157]):
+            series, calls = self._brent_snapshot({}, [self.history(age=8)])
+        self.assertEqual(calls.call_count, 1)
+        row = series["brent"]
+        self.assertEqual(row["source_check_status"], "unavailable")
+        self.assertEqual(row["quality_status"], "official-delayed")
+        self.assertNotIn("source_check_deferred", row)
+        self.assertFalse(row["fallback_used"])
+        self.assertEqual(row["source_check_failures"], 0)
+
     def test_budget_reduces_timeout_then_stops_new_connections_and_keeps_fallback(self):
         first, _ = self._brent_snapshot({}, [self.history()])
         self.clock.now.return_value += datetime.timedelta(hours=5)
-        times = iter([100, 249.5])
+        # Les quatre historiques sont reportés, la première autre source
+        # reçoit la demi-seconde restante du budget global.
+        times = iter([100] + [249.5] * 5)
         with mock.patch.object(builder, "monotonic", side_effect=lambda: next(times, 250)), \
                 mock.patch.object(builder._OPENER, "open", side_effect=TimeoutError()) as request, \
                 mock.patch.object(builder, "load_previous", return_value={"series": first}), \
@@ -456,6 +559,7 @@ class EiaOilFetchTest(unittest.TestCase):
         self.assertEqual(series["brent"]["quality_status"], "cached-current")
         self.assertTrue(notes)
         self.assertIsNone(builder._HTTP_DEADLINE)
+        self.assertIsNone(builder._EIA_DEADLINE)
 
     def test_seriesid_stocks_and_henry_hub_observation_age_not_retrieval_date(self):
         for name, code, limit in [("henry_hub", "RNGWHHD", 7), ("crude_stocks_us", "WCESTUS1", 10)]:

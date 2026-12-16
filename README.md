@@ -247,6 +247,14 @@ le moniteur conserve la date du dernier succès et signale le repli. Il réessai
 au cycle suivant. Après un nouvel échec, il espace les essais de quatre heures
 quand un historique encore valide permet de calculer le score.
 
+Les séries EIA sont examinées dans l’ordre du dernier contrôle, en commençant
+par le plus ancien. Le moniteur ne lance une requête que si son délai prévu
+tient dans les 60 premières secondes de la collecte. Une requête reportée garde
+sa place pour le cycle suivant et son compteur d’échecs reste inchangé. Le champ
+`source_check_deferred` permet de distinguer ce report d’une tentative infructueuse.
+Les autres familles disposent ainsi d’une plage réservée dans le budget de
+150 secondes. Les cartes de contexte sans score passent en dernier.
+
 ### 4. systemd
 
 ```bash

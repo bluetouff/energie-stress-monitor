@@ -46,7 +46,9 @@ OUT_PATH = os.environ.get("ENERGIE_OUT", os.path.join(HERE, "web", "snapshot.jso
 HTTP_TIMEOUT = int(os.environ.get("ENERGIE_TIMEOUT", "25"))
 # Marge pour terminer le calcul et l'écriture avant TimeoutStartSec=180.
 HTTP_BUDGET_SECONDS = 150
+EIA_BUDGET_SECONDS = 60
 _HTTP_DEADLINE = None
+_EIA_DEADLINE = None
 USER_AGENT = "l0g-energie-monitor/1.0 (+https://l0g.fr)"
 
 # Clés (jamais loggées, jamais écrites dans le snapshot)
@@ -128,7 +130,11 @@ def http_json(url, headers=None, timeout=HTTP_TIMEOUT):
 
 
 def _eia_json(url, probe=False):
-    return http_json(url, timeout=min(5 if probe else 25, HTTP_TIMEOUT))
+    timeout = min(5 if probe else 25, HTTP_TIMEOUT)
+    # Reporter plutôt que lancer un historique avec un délai amputé.
+    if _EIA_DEADLINE is not None and _EIA_DEADLINE - monotonic() < timeout:
+        raise _BudgetExpired("phase EIA terminée")
+    return http_json(url, timeout=timeout)
 
 
 class _EiaContractError(RuntimeError):
@@ -301,7 +307,7 @@ def _sorted_eia_pairs(pairs, end):
 def _check_fields(status, checked_at, history=None, recent=None, failures=0, retry=False):
     return {
         "source_check_status": status,
-        "source_check_at": _iso(checked_at),
+        "source_check_at": _iso(checked_at) if checked_at else None,
         "source_check_failures": failures,
         "source_retry_pending": retry,
         "source_history_date": history.isoformat() if history else None,
@@ -439,12 +445,23 @@ def _fetch_eia_cached(series_id, fetch, previous, delay_days):
         pairs = fetch(series_id, EIA_HISTORY, end)
         if not ZSCORE_WINDOW + MOMENTUM_LAG <= len(pairs) <= EIA_HISTORY:
             raise ValueError("historique EIA incomplet")
+    except _BudgetExpired as error:
+        # Aucune requête envoyée. Conserver la date du contrôle réel et la
+        # place de la série dans la file, sans lui compter une panne de plus.
+        _eia_diagnostic(series_id, error)
+        stamp = last_check or _utc_stamp(previous.get("source_checked_at"))
+        if stamp is None and cached:
+            stamp = cached[0]
+        check = _check_fields("unavailable", stamp,
+                              _eia_day(previous.get("source_history_date")),
+                              _eia_day(previous.get("source_recent_date")), failures, retry=True)
+        check["source_check_deferred"] = True
+        return reject(check)
     except Exception as error:
         cause = _eia_diagnostic(series_id, error)
         limit = STALE_MAX_AGE_DAYS if series_id in EIA_OIL_SERIES.values() else delay_days
         usable = (end - latest).days <= limit
-        retry = cause == "budget" or (
-            cause in ("timeout", "network", "http-5xx") and (not usable or failures == 0))
+        retry = cause in ("timeout", "network", "http-5xx") and (not usable or failures == 0)
         check = _check_fields("unavailable", datetime.now(timezone.utc),
                               failures=failures + 1, retry=retry)
         if cached:
@@ -873,8 +890,10 @@ def annotate_eia_provenance(series, notes):
         if meta.get("checked_at"):
             s["source_checked_at"] = meta["checked_at"]
             s["source_refresh_mode"] = meta["refresh_mode"]
+        s.pop("source_check_deferred", None)
         for field in ("source_check_status", "source_check_at", "source_history_date",
-                      "source_recent_date", "source_check_failures", "source_retry_pending"):
+                      "source_recent_date", "source_check_failures", "source_retry_pending",
+                      "source_check_deferred"):
             if field in meta:
                 s[field] = meta[field]
         if s.get("quality_status") == "unavailable":
@@ -908,12 +927,15 @@ def annotate_eia_provenance(series, notes):
 
 def collect():
     """Limiter les nouvelles requêtes. Le timeout urllib reste propre à chaque opération."""
-    global _HTTP_DEADLINE
-    _HTTP_DEADLINE = monotonic() + HTTP_BUDGET_SECONDS
+    global _HTTP_DEADLINE, _EIA_DEADLINE
+    start = monotonic()
+    _HTTP_DEADLINE = start + HTTP_BUDGET_SECONDS
+    _EIA_DEADLINE = start + EIA_BUDGET_SECONDS
     try:
         return _collect()
     finally:
         _HTTP_DEADLINE = None
+        _EIA_DEADLINE = None
 
 
 def _collect():
@@ -976,19 +998,28 @@ def _collect():
             sys.stderr.write("[warn] " + msg + "\n")
             return None
 
-    # --- Pétrole ---
-    brent = attempt("brent", fetch_brent,
-                    eia_series=EIA_OIL_SERIES["brent"],
-                    unit="$/bbl", direction=1.0, label="Brent · spot EIA")
-    wti = attempt("wti", fetch_wti,
-                  eia_series=EIA_OIL_SERIES["wti"],
-                  unit="$/bbl", direction=1.0, label="WTI · spot EIA")
-    attempt("crude_stocks_us", lambda prev: fetch_eia_series(EIA_SERIES["crude_stocks_us"], previous=prev),
-            eia_series=EIA_SERIES["crude_stocks_us"],
-            unit="kb", direction=-1.0, label="Stocks brut US (hors SPR)")
-    attempt("henry_hub", lambda prev: fetch_eia_series(EIA_SERIES["henry_hub"], previous=prev),
-            eia_series=EIA_SERIES["henry_hub"],
-            unit="$/MMBtu", direction=1.0, label="Henry Hub · spot EIA")
+    def last_control(name):
+        row = prev_series.get(name)
+        if not isinstance(row, dict):
+            row = {}
+        stamp = _utc_stamp(row.get("source_check_at")) or _utc_stamp(row.get("source_checked_at"))
+        return stamp is not None, stamp, _eia_day(row.get("date")) or date.min
+
+    # Servir d'abord les contrôles les plus anciens. Un cache valide ou un
+    # délai d'incident en cours ne consomme aucun créneau réseau.
+    requests = {
+        "brent": (fetch_brent, EIA_OIL_SERIES["brent"], "$/bbl", 1.0, "Brent · spot EIA"),
+        "wti": (fetch_wti, EIA_OIL_SERIES["wti"], "$/bbl", 1.0, "WTI · spot EIA"),
+        "crude_stocks_us": (lambda prev: fetch_eia_series(EIA_SERIES["crude_stocks_us"], previous=prev),
+                            EIA_SERIES["crude_stocks_us"], "kb", -1.0, "Stocks brut US (hors SPR)"),
+        "henry_hub": (lambda prev: fetch_eia_series(EIA_SERIES["henry_hub"], previous=prev),
+                      EIA_SERIES["henry_hub"], "$/MMBtu", 1.0, "Henry Hub · spot EIA"),
+    }
+    histories = {}
+    for name in sorted(requests, key=last_control):
+        fetch, code, unit, direction, label = requests[name]
+        histories[name] = attempt(name, fetch, eia_series=code, unit=unit, direction=direction, label=label)
+    brent, wti = histories["brent"], histories["wti"]
     annotate_eia_provenance(series, notes)
 
     if brent and wti:
@@ -1011,7 +1042,13 @@ def _collect():
     attempt("elec_de", lambda: fetch_entsoe_dayahead(EIC_DE),
             unit="€/MWh", direction=1.0, label="Day-ahead Allemagne (DE-LU)")
 
-    # France mix + CO2 (ODRE)
+    # --- Positionnement (CFTC) ---
+    attempt("cftc_wti_net", lambda: fetch_cftc_net(CFTC_WTI),
+            unit="contrats", direction=1.0, label="Net spéculatif WTI")
+    attempt("cftc_natgas_net", lambda: fetch_cftc_net(CFTC_NATGAS),
+            unit="contrats", direction=1.0, label="Net spéculatif NatGas")
+
+    # France mix + CO2 (ODRE), hors score, après les séries du composite.
     try:
         fr = fetch_odre_france()
         if fr:
@@ -1055,12 +1092,6 @@ def _collect():
                             FALLBACK_MAX_AGE_DAYS[k],
                         )
                     )
-
-    # --- Positionnement (CFTC) ---
-    attempt("cftc_wti_net", lambda: fetch_cftc_net(CFTC_WTI),
-            unit="contrats", direction=1.0, label="Net spéculatif WTI")
-    attempt("cftc_natgas_net", lambda: fetch_cftc_net(CFTC_NATGAS),
-            unit="contrats", direction=1.0, label="Net spéculatif NatGas")
 
     return series, notes
 
